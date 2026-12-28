@@ -44,7 +44,13 @@ const FLASHLIGHT: u32 = 0x44E7_75A3;
 const FISHING_ROD: u32 = 0x6260_CDB7;
 // The research notes and the user's inventory dump identify this as the knife.
 // Its projectile fire type is genuine; it can also perform the native melee actions.
-const DUAL_USE_KNIFE: u32 = 0x7155_CD2C;
+pub const DUAL_USE_KNIFE: u32 = 0x7155_CD2C;
+
+/// Pocket gadgets and the dual-use knife stay selectable without occupying the six
+/// external loadout slots (hands, holsters, or back).
+pub fn is_pocket_selectable(weapon: u32) -> bool {
+    matches!(weapon, BINOCULARS | FLASHLIGHT | FISHING_ROD | DUAL_USE_KNIFE)
+}
 // These hand-held items can report no firearm or ammo. Match the weapon
 // identifiers observed in hand, not the separate inventory entry IDs.
 const MOLOTOV: u32 = 0x5D20_01C8;
@@ -200,8 +206,8 @@ impl Loadout {
     }
 
     fn selectable(&self, item: &Item) -> bool {
-        // These three named tools can live in the inventory without occupying a weapon slot.
-        matches!(item.weapon, BINOCULARS | FLASHLIGHT | FISHING_ROD) || self.0.contains(&Some(item.guid))
+        // Pocket gadgets and the dual-use knife can live in the inventory without occupying a weapon slot.
+        is_pocket_selectable(item.weapon) || self.0.contains(&Some(item.guid))
     }
 }
 
@@ -216,7 +222,11 @@ pub fn in_hand(base: usize) -> Option<Option<(u64, u64)>> {
 /// weapon info (for finding what marks a gun).
 pub fn item_dump(base: usize, guid: (u64, u64), out: &mut Vec<String>) {
     let Some(inv) = component(base, 0x26) else { return };
-    let tab = r64(r64(inv + 0x18) + 0x10);
+    let holder = r64(inv + 0x18);
+    if !ptr(holder) {
+        return;
+    }
+    let tab = r64(holder + 0x10);
     if !ptr(tab) {
         return;
     }
@@ -416,7 +426,11 @@ pub fn scan(base: usize) -> Vec<Item> {
     let mut out = Vec::new();
     let Some(loadout) = Loadout::read(base) else { return out };
     let Some(inv) = component(base, 0x26) else { return out };
-    let tab = r64(r64(inv + 0x18) + 0x10);
+    let holder = r64(inv + 0x18);
+    if !ptr(holder) {
+        return out;
+    }
+    let tab = r64(holder + 0x10);
     if !ptr(tab) {
         return out;
     }
@@ -460,13 +474,13 @@ impl Slots {
         self.replace(scan(base))
     }
 
-    fn replace(&mut self, found: Vec<Item>) -> Option<String> {
+    pub(crate) fn replace(&mut self, found: Vec<Item>) -> Option<String> {
         let mut fresh: [Vec<Item>; 8] = [const { Vec::new() }; 8];
         for i in found {
             fresh[usize::from(i.key.clamp(2, 9) - 2)].push(i);
         }
         for b in &mut fresh {
-            b.sort_by_key(|i| (i.weapon, i.guid.1));
+            b.sort_by_key(|i| (i.weapon != DUAL_USE_KNIFE, i.weapon, i.guid.1));
         }
         if fresh == self.buckets {
             return None;
@@ -540,6 +554,10 @@ impl Slots {
             return;
         }
         let guid = (SEEN_LO.load(Ordering::Relaxed) as u64, SEEN_HI.load(Ordering::Relaxed) as u64);
+        self.follow_guid(guid);
+    }
+
+    pub(crate) fn follow_guid(&mut self, guid: (u64, u64)) {
         if guid == (0, 0) {
             self.active = 1;
             return;
