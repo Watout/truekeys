@@ -17,6 +17,9 @@ extern crate alloc;
 mod config;
 mod glyphs;
 mod icons;
+#[cfg(test)]
+#[path = "../spec_tests/icon_contract_tests.rs"]
+mod icon_contract_tests;
 #[cfg(all(any(feature = "standin", feature = "pengvin", feature = "asi"), not(test)))]
 mod standin;
 
