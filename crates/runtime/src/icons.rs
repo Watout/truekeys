@@ -331,14 +331,31 @@ pub fn shop_hint_key(action: &str, tabs: bool, tab_keys: [u16; 2]) -> Option<u16
     }
 }
 
-/// The key a `layer:` section that is on binds to `action` (the first of `layers` that does).
+/// The key a `layer:` section that is on binds to `action` (the first of `layers` that does),
+/// matching either a direct positive `What::Action` or a `What::Key(nk)` alias where `nk` is the
+/// action's spare native key (`F13..=F24`).
 pub fn layer_key_for_action(cfg: &Config, layers: &[&str], action: &str) -> Option<u16> {
+    let native_spare = cfg
+        .keybind
+        .iter()
+        .find(|(n, _)| n == action)
+        .map(|&(_, k)| k)
+        .filter(|&k| spare(k));
     layers.iter().find_map(|name| {
         let i = cfg.sections.iter().position(|s| s.name == *name)?;
-        cfg.sections[i]
-            .binds
+        let binds = &cfg.sections[i].binds;
+        binds
             .iter()
-            .find(|(_, ts)| ts.iter().any(|t| matches!(&t.what, What::Action(n, _, v) if n == action && *v > 0.0)))
+            .find(|(_, ts)| {
+                ts.iter()
+                    .any(|t| matches!(&t.what, What::Action(n, _, v) if n == action && *v > 0.0))
+            })
+            .or_else(|| {
+                let nk = native_spare?;
+                binds
+                    .iter()
+                    .find(|(_, ts)| ts.iter().any(|t| matches!(t.what, What::Key(k) if k == nk)))
+            })
             .map(|&(c, _)| c)
     })
 }
