@@ -365,8 +365,13 @@ mod tests {
     #[test]
     fn a_move_between_a_hidden_interaction_and_a_section_waits_in_both_directions() {
         let original = crate::editor::default_ini();
-        let moved = original.replacen("TALK INTERACT_LOCKON_Y DYNAMIC_SCENARIO", "TALK DYNAMIC_SCENARIO", 1)
-            .replacen("[foot]\n", "[foot]\nF = INTERACT_LOCKON_Y\n", 1);
+        let foot_header = if original.contains("[foot]\r\n") { "[foot]\r\n" } else { "[foot]\n" };
+        let eol = if foot_header.ends_with("\r\n") { "\r\n" } else { "\n" };
+        let moved = original
+            .replacen("TALK INTERACT_LOCKON_Y DYNAMIC_SCENARIO", "TALK DYNAMIC_SCENARIO", 1)
+            .replacen(foot_header, &format!("{foot_header}F = INTERACT_LOCKON_Y{eol}"), 1);
+        assert!(!moved.contains("TALK INTERACT_LOCKON_Y DYNAMIC_SCENARIO"));
+        assert!(moved.lines().any(|line| line == "F = INTERACT_LOCKON_Y"));
         for (live, proposed) in [(original, moved.as_str()), (moved.as_str(), original)] {
             let plan = plan_swap(Some(live), proposed, true);
             assert!(plan.write == live, "the interaction must keep exactly one route");

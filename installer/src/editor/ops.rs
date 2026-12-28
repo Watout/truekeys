@@ -1496,7 +1496,7 @@ mod tests {
 
     #[test]
     fn a_direct_rear_view_binding_replaces_its_stock_foot_shortcut_in_either_order() {
-        let original = def();
+        let original = upstream_def();
         for look_first in [true, false] {
             for way in ["row", "control", "picker"] {
                 let mut d = original.clone();
@@ -1530,7 +1530,7 @@ mod tests {
 
     #[test]
     fn a_cleared_rear_view_can_be_assigned_to_its_shortcut_and_reset() {
-        let original = def();
+        let original = upstream_def();
         let cleared = clear_native_words(&original, "C", &["LOOK_BEHIND".into()]).unwrap().0;
         let (moved, notes) = add_action(&cleared, "foot", "Mouse3", "LOOK_BEHIND", AddTo::Native).unwrap();
         assert!(!notes.is_empty());
@@ -1543,6 +1543,35 @@ mod tests {
             assert_eq!(route(&restored, "foot", "Mouse3"), route(&original, "foot", "Mouse3"));
             assert!(native_line(&restored, "C", "LOOK_BEHIND").is_some());
             assert!(native_line(&restored, "Mouse3", "LOOK_BEHIND").is_none());
+        }
+    }
+
+    #[test]
+    fn moving_rear_view_to_mouse3_on_default_has_no_foot_side_effects() {
+        let original = def();
+        let foot_binds = |d: &Doc| -> Vec<(String, Vec<String>)> {
+            Model::build(d)
+                .section("foot")
+                .map(|s| s.binds.iter().map(|b| (b.key.clone(), b.words.clone())).collect())
+                .unwrap_or_default()
+        };
+        let moved = move_word(&original, "C", "Mouse3", "LOOK_BEHIND").unwrap().0;
+        assert!(native_line(&moved, "Mouse3", "LOOK_BEHIND").is_some());
+        assert!(native_line(&moved, "C", "LOOK_BEHIND").is_none());
+        assert!(native_line(&moved, "C", "FOCUS_CAM").is_some());
+        assert_eq!(foot_binds(&moved), foot_binds(&original));
+        assert_eq!(route(&moved, "aim", "Mouse3"), route(&original, "aim", "Mouse3"));
+        assert_eq!(route(&moved, "map", "Mouse3"), route(&original, "map", "Mouse3"));
+        for order in [["C", "Mouse3"], ["Mouse3", "C"]] {
+            let mut restored = moved.clone();
+            for key in order {
+                restored = reset_key(&restored, &original, "foot", key).unwrap().0;
+            }
+            assert!(native_line(&restored, "C", "LOOK_BEHIND").is_some());
+            assert!(native_line(&restored, "Mouse3", "LOOK_BEHIND").is_none());
+            assert_eq!(foot_binds(&restored), foot_binds(&original));
+            assert_eq!(route(&restored, "aim", "Mouse3"), route(&original, "aim", "Mouse3"));
+            assert_eq!(route(&restored, "map", "Mouse3"), route(&original, "map", "Mouse3"));
         }
     }
 

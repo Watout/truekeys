@@ -1257,16 +1257,15 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
         assert!(notes.is_empty(), "{notes:?}");
         assert!(!cfg.mouse.plane_steer);
         assert_eq!(cfg.plane_look_key, Some(4));
-        for (side, letter, num) in [("LEFT", b'A', 0x64), ("RIGHT", b'D', 0x66)] {
+        for (side, yaw_key, roll_key) in [("LEFT", b'Q', b'A'), ("RIGHT", b'E', b'D')] {
             for prefix in ["VEH_FLY", "VEH_PLANE"] {
                 let yaw = alloc::format!("{prefix}_YAW_{side}");
-                assert!(cfg.keybind.iter().any(|(name, key)| name == &yaw && *key == letter as u16));
+                assert!(cfg.keybind.iter().any(|(name, key)| name == &yaw && *key == yaw_key as u16));
             }
             for state in ["plane", "heli"] {
                 let chain = cfg.chain(state, false);
-                let bindings = cfg.lookup(&chain, num).unwrap();
+                let bindings = cfg.lookup(&chain, roll_key as u16).unwrap();
                 assert!(bindings.iter().any(|t| matches!(&t.what, What::Action(name, _, _) if name == "VEH_FLY_ROLL_LR")));
-                assert!(cfg.lookup(&chain, letter as u16).unwrap().is_empty());
                 assert!(cfg.lookup(&chain, 4).is_none_or(|targets| targets.is_empty()));
             }
         }
@@ -1473,8 +1472,8 @@ plane_sensitivity = 0
             assert_eq!(c.talk_takes(&chain, key("W"), &[rmb]), None);
             assert_eq!(c.with_held_layers(chain, &[], &[e]).1, ["talk"]);
         }
-        // G talks to the driver there, as on foot; H is the negative reply.
-        for (k, action) in [("G", "INTERACT_LOCKON_POS"), ("H", "INTERACT_LOCKON_NEG")] {
+        // Mouse5 talks to the driver there, as on foot; Mouse4 is the negative reply.
+        for (k, action) in [("Mouse5", "INTERACT_LOCKON_POS"), ("Mouse4", "INTERACT_LOCKON_NEG")] {
             let targets = c.lookup(&c.chain("passenger", false), key(k)).unwrap();
             assert!(targets.iter().any(|t| matches!(&t.what, What::Action(n, ..) if n == action)), "{k}");
         }
@@ -1498,13 +1497,14 @@ plane_sensitivity = 0
             assert!(what(&chain, "Left").contains(&What::Key(key("F15"))));
             assert!(matches!(&what(&chain, "WheelUp")[0], What::Action(n, ..) if n == "HUD_QUICK_SELECT_STICK_UP"));
         }
-        // Without it: the stations. Aiming alone: X switches shoulder and the wheel zooms.
+        // Without it: the stations. Aiming alone: V switches shoulder and the wheel zooms + toggles sight.
         let (chain, names) = c.with_held_layers(c.chain("foot", false), &[], &[key("Left")]);
         assert_eq!(names, ["radio"]);
         assert!(matches!(&what(&chain, "WheelUp")[0], What::Action(n, ..) if n == "HUD_QUICK_SELECT_AUDIO_SELECTION_PREV"));
         let (chain, names) = c.with_held_layers(c.chain("foot", true), &[], &[key("Mouse2")]);
         assert!(names.is_empty());
-        assert_eq!(what(&chain, "X"), [What::Key(key("F16"))]);
+        assert_eq!(what(&chain, "V"), [What::Key(key("F16"))]);
+        assert_eq!(what(&chain, "X"), []);
         let shoulder: Vec<u16> = c.keybind.iter().filter(|(a, _)| a == "SWITCH_SHOULDER").map(|&(_, k)| k).collect();
         assert_eq!(shoulder, [key("F16")]);
         // The zoom only takes a native key: the wheel presses it, and no other key has it (#22).
@@ -1513,16 +1513,17 @@ plane_sensitivity = 0
             let on: Vec<u16> = c.keybind.iter().filter(|(a, _)| a == action).map(|&(_, k)| k).collect();
             assert_eq!(on, [key(spare)]);
         }
-        // Aim down the sight: its own native key, pressed by V and the wheel up while aiming; Shift
-        // is sprint only, so sprint starts while aiming. V's camera view is a spare key, so V while
-        // aiming doesn't switch the camera too.
+        // Aim down the sight: its own native key, pressed by the wheel while aiming; Shift is
+        // sprint only, so sprint starts while aiming. V's camera view is a spare key, so V while
+        // aiming switches shoulder without switching the camera too.
         let on = |action: &str| -> Vec<u16> { c.keybind.iter().filter(|(a, _)| a == action).map(|&(_, k)| k).collect() };
         assert_eq!(on("ACCURATE_AIM"), [key("F19")]);
         assert_eq!(on("NEXT_CAMERA"), [key("F20")]);
         assert_eq!(on("SPRINT"), [key("LShift")]);
-        assert_eq!(what(&chain, "V"), [What::Key(key("F19"))]);
-        let up = c.lookup(&chain, key("WheelUp")).unwrap();
-        assert!(up.iter().any(|t| t.tap && t.what == What::Key(key("F19"))));
+        for wheel in ["WheelUp", "WheelDown"] {
+            let wt = c.lookup(&chain, key(wheel)).unwrap();
+            assert!(wt.iter().any(|t| t.tap && t.what == What::Key(key("F19"))));
+        }
         assert_eq!(what(&chain, "LShift"), []);
         let (foot, _) = c.with_held_layers(c.chain("foot", false), &[], &[]);
         assert_eq!(what(&foot, "V"), [What::Key(key("F20"))]);
@@ -1580,13 +1581,18 @@ plane_sensitivity = 0
                 assert!(!presses, "{state}: {k} presses no other key");
             }
         }
-        // Flying: pitch / roll on the numpad only; the arrows keep their D-pad jobs.
+        // Flying: pitch on W / S and roll on A / D; Num8 / Num5 are masked off and the arrows keep their D-pad jobs.
         for state in ["heli", "plane"] {
             let chain = c.chain(state, false);
             for k in ["Up", "Down", "Left", "Right"] {
                 assert!(c.lookup(&chain, key_code(k).unwrap()).is_none(), "{state}: {k} doesn't fly");
             }
-            assert!(c.lookup(&chain, key_code("Num8").unwrap()).is_some(), "{state}: Num8 pitches");
+            for k in ["Num8", "Num5"] {
+                assert!(c.lookup(&chain, key_code(k).unwrap()).is_some_and(|t| t.is_empty()), "{state}: {k} is masked off");
+            }
+            for k in ["W", "S", "A", "D"] {
+                assert!(c.lookup(&chain, key_code(k).unwrap()).is_some_and(|t| !t.is_empty()), "{state}: {k} controls flight");
+            }
         }
     }
 
@@ -1594,7 +1600,7 @@ plane_sensitivity = 0
     fn g_and_h_answer_with_or_without_aiming() {
         // The safe's "retry?" prompt asks for the lock-on replies while nobody is aiming.
         let (c, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
-        for (key, action) in [("G", "INTERACT_LOCKON_POS"), ("H", "INTERACT_LOCKON_NEG")] {
+        for (key, action) in [("Mouse5", "INTERACT_LOCKON_POS"), ("Mouse4", "INTERACT_LOCKON_NEG")] {
             for aiming in [false, true] {
                 let t = c.lookup(&c.chain("foot", aiming), key_code(key).unwrap()).expect("bound on foot");
                 assert!(t.iter().any(|t| matches!(&t.what, What::Action(n, ..) if n == action)), "{key}, aiming: {aiming}");
@@ -1620,9 +1626,11 @@ plane_sensitivity = 0
             assert!(!has_talk, "{state}: no talk layer");
         }
         let g = key_code("G").unwrap();
+        let m5 = key_code("Mouse5").unwrap();
         let car = c.chain("car", false);
-        let confirm = c.lookup(&car, g).expect("G confirms vehicle prompts");
-        assert!(confirm.iter().any(|t| t.what == What::Key(g)), "G keeps the native horn / quick ability");
+        let horn = c.lookup(&car, g).expect("G keeps the native horn / quick ability");
+        assert!(horn.iter().any(|t| t.what == What::Key(g)), "G keeps the native horn / quick ability");
+        let confirm = c.lookup(&car, m5).expect("Mouse5 confirms vehicle prompts");
         for action in ["INTERACT_LOCKON_POS", "INTERACT_POS"] {
             assert!(confirm.iter().any(|t| matches!(&t.what, What::Action(n, ..) if n == action)));
         }
@@ -1638,7 +1646,7 @@ plane_sensitivity = 0
 
     #[test]
     fn grapple_release_is_separate_from_grab_and_other_controls() {
-        let (cfg, notes) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        let (cfg, notes) = Config::parse(include_str!("../../../config/previous/076-5716d5a.ini"));
         assert!(notes.is_empty(), "{notes:?}");
         let bindings = |name: &str| cfg.keybind.iter().filter_map(|(n, k)| (n == name).then_some(*k)).collect::<Vec<_>>();
         let grab = bindings("MELEE_GRAPPLE");
@@ -1846,21 +1854,24 @@ plane_sensitivity = 0
         let (_, notes) = Config::parse("[foot]\nE = short(200-100):key:F21 hold:tap:JUMP toggle:short:key:F21\n");
         assert_eq!(notes.len(), 3, "{notes:?}");
 
-        // Default bindings: PICKUP (LB) and carry/loot/interact (Y / D-pad right) use separate
-        // spare native keys F21 / F22, PROMPT_PAGE_NEXT is on Q (on-foot RB), and [foot] E splits
-        // short press vs hold cleanly.
+        // Default bindings: PICKUP (F21), carry/loot/interact (F22), and holster (F24) use
+        // separate spare native keys; PROMPT_PAGE_NEXT is on Q; [foot] E holds F22 directly while
+        // [foot] Tab triggers F21 (pickup) then F24 (holster) on short press alongside F13.
         let (def, notes) = Config::parse(include_str!("../../../config/truekeys.ini"));
         assert!(notes.is_empty(), "{notes:?}");
         let on = |a: &str| -> Vec<u16> { def.keybind.iter().filter(|(n, _)| n == a).map(|&(_, k)| k).collect() };
         assert_eq!(on("PICKUP"), [key_code("F21").unwrap()]);
+        assert_eq!(on("TOGGLE_HOLSTER"), [key_code("F24").unwrap()]);
         for a in ["CONTEXT", "CONTEXT_Y", "LOOT", "LOOT2", "TALK", "DYNAMIC_SCENARIO"] {
             assert_eq!(on(a), [key_code("F22").unwrap()], "{a}");
         }
         assert_eq!(on("PROMPT_PAGE_NEXT"), [key_code("Q").unwrap()]);
         let foot_e = def.lookup(&def.chain("foot", false), key_code("E").unwrap()).expect("[foot] E");
-        assert!(foot_e.iter().any(|t| t.short && t.what == What::Key(key_code("F21").unwrap())));
-        assert!(foot_e.iter().any(|t| t.hold && t.what == What::Key(key_code("F22").unwrap())));
-        assert!(!foot_e.iter().any(|t| t.hold && t.what == What::Key(key_code("F21").unwrap())));
+        assert!(foot_e.iter().any(|t| !t.short && !t.hold && t.what == What::Key(key_code("F22").unwrap())));
+        let foot_tab = def.lookup(&def.chain("foot", false), key_code("Tab").unwrap()).expect("[foot] Tab");
+        assert!(foot_tab.iter().any(|t| t.short && t.what == What::Key(key_code("F21").unwrap())));
+        assert!(foot_tab.iter().any(|t| t.short && t.what == What::Key(key_code("F24").unwrap())));
+        assert!(!foot_tab.iter().any(|t| t.hold && t.what == What::Key(key_code("F21").unwrap())));
     }
 
     #[test]

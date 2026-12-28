@@ -2338,7 +2338,7 @@ mod language_tests {
             (Language::SimplifiedChinese, "E", "情境互动"),
             (Language::SimplifiedChinese, "R", "载具装填弹药"),
             (Language::SimplifiedChinese, "A", "汽车左转"),
-            (Language::SimplifiedChinese, "Num8", "载具上下移动"),
+            (Language::SimplifiedChinese, "LShift", "载具上下移动"),
             (Language::BrazilianPortuguese, "E", "INTERAGIR"),
         ] {
             if i18n::current() != lang {

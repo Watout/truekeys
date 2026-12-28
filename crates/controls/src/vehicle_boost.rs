@@ -154,8 +154,8 @@ mod tests {
     #[test]
     fn aliases_and_direct_actions_cannot_split_a_shared_key() {
         let preset = include_str!("../../../config/truekeys.ini");
-        let boost = "B = VEH_CAR_BOOST";
-        let remapped = preset.replace(boost, "Z = VEH_CAR_BOOST");
+        assert!(Route::new(&Config::parse(preset).0).active("car", true));
+        let remapped = format!("{}\n[native]\nZ = VEH_CAR_BOOST\n", preset.replace(" VEH_CAR_BOOST", ""));
         let independent = Config::parse(&remapped).0;
         assert!(Route::new(&independent).active("car", true));
         for extra in [

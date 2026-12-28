@@ -492,6 +492,12 @@ mod tests {
         cfg
     }
 
+    fn upstream_stock() -> Config {
+        let (cfg, notes) = Config::parse(include_str!("../../../config/previous/076-5716d5a.ini"));
+        assert!(notes.is_empty(), "{notes:?}");
+        cfg
+    }
+
     fn alias(targets: &[Target], name: &str) -> bool {
         targets
             .iter()
@@ -652,7 +658,7 @@ mod tests {
 
     #[test]
     fn native_click_wins_without_cancel_or_aim_and_melee_returns_on_next_press() {
-        let cfg = stock();
+        let cfg = upstream_stock();
         let chain = cfg.with_layer(cfg.chain("foot", false), "melee");
         let click = key_code("Mouse1").unwrap();
         for token in [
@@ -730,7 +736,7 @@ mod tests {
 
     #[test]
     fn held_throw_and_cancel_have_independent_releases() {
-        let cfg = stock();
+        let cfg = upstream_stock();
         let chain = cfg.with_layer(cfg.chain("foot", false), "melee");
         let click = key_code("Mouse1").unwrap();
         let cancel = key_code("R").unwrap();
@@ -820,7 +826,7 @@ mod tests {
 
     #[test]
     fn drop_kicks_once_on_short_release_and_never_at_or_after_the_threshold() {
-        let cfg = stock();
+        let cfg = upstream_stock();
         let chain = cfg.with_layer(cfg.chain("foot", false), "melee");
         let r = key_code("R").unwrap();
         let kick = key_code("F23");
@@ -895,7 +901,7 @@ mod tests {
 
     #[test]
     fn unrelated_held_mouse_input_does_not_invent_a_cancel_prompt() {
-        let cfg = stock();
+        let cfg = upstream_stock();
         let chain = cfg.with_layer(cfg.chain("foot", false), "melee");
         let click = key_code("Mouse1").unwrap();
         let r = key_code("R").unwrap();

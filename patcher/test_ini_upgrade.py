@@ -35,6 +35,11 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(result, 'upgraded')
         self.assertEqual(text, NEW)
         self.assertTrue(os.path.exists(self.ini + '.before-1'))
+        latest_prev = os.path.join(PREVIOUS, '076-5716d5a.ini')
+        self.assertTrue(os.path.isfile(latest_prev))
+        result2, text2, _ = self.run_upgrade(up.read(latest_prev))
+        self.assertEqual(result2, 'upgraded')
+        self.assertEqual(text2, NEW)
 
     def test_upgrade_skips_existing_files_and_keeps_the_exact_old_bytes(self):
         old = FIRST.replace('\n', '\r\n').encode('utf-8')

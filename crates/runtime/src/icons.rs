@@ -540,15 +540,15 @@ mod tests {
         for other in ["foot", "passenger", "heli", "plane", "motorbike", "menu"] {
             assert_eq!(hint(&cfg, other), key_code("Q"), "{other}");
         }
-        let alternate = ini.replacen("Mouse1 = VEH_ATTACK VEH_CAR_ATTACK", "Mouse4 = VEH_ATTACK VEH_CAR_ATTACK", 1);
-        assert_eq!(hint(&Config::parse(&alternate).0, "car"), key_code("Mouse4"));
+        let alternate = ini.replacen("Mouse1 = VEH_ATTACK VEH_CAR_ATTACK", "K = VEH_ATTACK VEH_CAR_ATTACK", 1);
+        assert_eq!(hint(&Config::parse(&alternate).0, "car"), key_code("K"));
         let car = |action: &str| {
             let ini = ini.replacen("[car : vehicle]", &alloc::format!("[car : vehicle]\n{action}"), 1);
             let (cfg, notes) = Config::parse(&ini);
             assert!(notes.is_empty(), "{notes:?}");
             hint(&cfg, "car")
         };
-        assert_eq!(car("P = VEH_CAR_ATTACK"), key_code("P"));
+        assert_eq!(car("O = VEH_CAR_ATTACK"), key_code("O"));
         assert_eq!(car("T = COVER"), key_code("T"));
         assert_eq!(car("Q ="), key_code("Q"));
         assert_eq!(car("Q = VEH_HORN"), key_code("Q"));
@@ -581,7 +581,7 @@ mod tests {
     fn claw_arm_prompt_shows_the_numpad_keys() {
         let (c, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
         assert!(is_paired_axis("VEH_ARTICULATED_ARM_MOVE_UD"));
-        assert_eq!(axis_keys(&c, "car", "VEH_ARTICULATED_ARM_MOVE_UD"), Some([key_code("Num8").unwrap(), key_code("Num5").unwrap()]));
+        assert_eq!(axis_keys(&c, "car", "VEH_ARTICULATED_ARM_MOVE_UD"), Some([key_code("LShift").unwrap(), key_code("LCtrl").unwrap()]));
     }
 
     #[test]
@@ -659,16 +659,17 @@ mod tests {
         assert_eq!(a("foot", "HUD_QUICK_SELECT_NEXT_WHEEL"), key_code("Mouse2"));
         assert_eq!(a("foot", "HUD_QUICK_SELECT_QUICK_USE_SECONDARY"), key_code("F"));
         assert_eq!(a("foot", "PHONE"), key_code("N"));
-        // Through a spare key, pressed while aiming: the wheel zooms a scope, X switches shoulder.
+        // Through a spare key, pressed while aiming: the wheel zooms a scope, V switches shoulder.
         assert_eq!(a("foot", "SNIPER_ZOOM_IN_SECONDARY"), key_code("WheelUp"));
         assert_eq!(a("foot", "SNIPER_ZOOM_OUT_SECONDARY"), key_code("WheelDown"));
         assert_eq!(a("passenger", "SNIPER_ZOOM_IN_SECONDARY"), key_code("WheelUp"));
         assert_eq!(a("passenger", "SNIPER_ZOOM_OUT_SECONDARY"), key_code("WheelDown"));
         assert_eq!(a("passenger", "VEH_SELECT_PREV_WEAPON"), key_code("WheelUp"));
         assert_eq!(a("passenger", "VEH_SELECT_NEXT_WEAPON"), key_code("WheelDown"));
-        assert_eq!(a("foot", "SWITCH_SHOULDER"), key_code("X"));
-        // Dropped-weapon pickup (F21) and interact / loot / carry (F22) both still display [E].
-        for action in ["PICKUP", "LOOT", "LOOT2", "CONTEXT", "CONTEXT_Y", "DYNAMIC_SCENARIO", "TALK"] {
+        assert_eq!(a("foot", "SWITCH_SHOULDER"), key_code("V"));
+        // Dropped-weapon pickup (F21) is on Tab; interact / loot / carry (F22) stay on [E].
+        assert_eq!(a("foot", "PICKUP"), key_code("Tab"));
+        for action in ["LOOT", "LOOT2", "CONTEXT", "CONTEXT_Y", "DYNAMIC_SCENARIO", "TALK"] {
             assert_eq!(a("foot", action), key_code("E"), "{action}");
         }
         assert_eq!(a("foot", "PROMPT_PAGE_NEXT"), key_code("Q"));

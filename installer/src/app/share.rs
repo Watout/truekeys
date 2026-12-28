@@ -97,7 +97,9 @@ mod tests {
 
     #[test]
     fn a_shared_preset_round_trips() {
-        let mine = payload::INI.replace("aim_sensitivity = 0.7", "aim_sensitivity = 0.9").replace("\nG = INTERACT_LOCKON_POS INTERACT_POS\n", "\nG = INTERACT_LOCKON_POS\n");
+        let mine = payload::INI
+            .replace("aim_sensitivity = 0.7", "aim_sensitivity = 0.9")
+            .replacen("Mouse5 = INTERACT_LOCKON_POS INTERACT_POS", "Mouse5 = INTERACT_LOCKON_POS", 1);
         let shared = export_text("Southpaw\n", &mine);
         assert!(shared.starts_with("# truekeys preset: Southpaw\n# made with truekeys "));
         // exporting again keeps one header
@@ -107,11 +109,11 @@ mod tests {
         assert_eq!(got.made_with.as_deref(), Some(VERSION));
         assert_eq!(got.from, None);
         assert_eq!(got.text, mine, "this version's file comes back as it was");
-        assert!(got.changes.iter().any(|(s, k)| s == "foot" && k.iter().any(|k| k == "G")), "{:?}", got.changes);
+        assert!(got.changes.iter().any(|(s, k)| s == "foot" && k.iter().any(|k| k == "Mouse5")), "{:?}", got.changes);
         assert!(got.changes.iter().any(|(s, k)| s == "mouse" && k.iter().any(|k| k == "aim_sensitivity")), "{:?}", got.changes);
         assert!(got.problems.is_empty(), "{:?}", got.problems);
         // A misspelt action is reported.
-        let typo = read("x", &mine.replace("\nC = LOOK_BEHIND\n", "\nC = LOOK_BEHIND LOOK_BEHND\n")).unwrap();
+        let typo = read("x", &mine.replacen("C = LOOK_BEHIND", "C = LOOK_BEHIND LOOK_BEHND", 1)).unwrap();
         assert!(typo.problems.iter().any(|p| p.contains("unknown action LOOK_BEHND")), "{:?}", typo.problems);
     }
 

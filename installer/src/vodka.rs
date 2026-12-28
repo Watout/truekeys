@@ -210,7 +210,7 @@ mod tests {
         assert_eq!(added, "[options]\nvodka = on\ntap_ms = 120\n");
         assert!(ini_on(&set_ini("[foot]\nW = MOVE_UD*-1\n", true)));
         // The default file has the line.
-        assert!(!ini_on(crate::payload::INI) && crate::payload::INI.contains("\nvodka = off\n"));
+        assert!(!ini_on(crate::payload::INI) && crate::payload::INI.lines().any(|l| l == "vodka = off"));
     }
 
     #[test]

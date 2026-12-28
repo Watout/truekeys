@@ -1485,16 +1485,16 @@ mod tests {
         let label = |v: &View, k: &str| primary(&v.keys[k]).map(|c| c.label.clone()).unwrap();
         assert_eq!(label(&foot, "Space"), "Jump");
         assert_eq!(label(&foot, "R"), "Reload");
-        assert_eq!(label(&foot, "J"), "Melee grapple release");
         assert_eq!(label(&foot, "W"), "Move forward");
-        assert_eq!(label(&foot, "E"), "Pickup / Context");
+        assert_eq!(label(&foot, "E"), "Context");
         assert_eq!(label(&foot, "CapsLock"), "Special ability");
         assert_eq!(label(&foot, "V"), "Next camera");
-        assert_eq!(label(&foot, "1"), "Weapon slot 1");
+        assert_eq!(label(&foot, "1"), "Weapon slot 3");
+        assert_eq!(label(&foot, "4"), "Weapon slot 1");
         assert_eq!(label(&foot, "Tab"), "Open wheel menu");
         let aim = state_view(&m, state("aim").unwrap());
-        assert_eq!(label(&aim, "X"), "Switch shoulder");
-        assert_eq!(label(&aim, "V"), "Accurate aim");
+        assert_eq!(label(&aim, "V"), "Switch shoulder");
+        assert_eq!(label(&aim, "Mouse3"), "Tag target");
         let car = state_view(&m, state("car").unwrap());
         assert_eq!(label(&car, "A"), "Steer left");
         assert_eq!(label(&car, "Q"), "Radio menu");
@@ -1510,14 +1510,17 @@ mod tests {
         }
         // the F-keys the plug-in uses itself are internal, never on the board
         assert!(foot.keys.get("F22").is_some_and(|s| s.controls.iter().any(|c| c.label == "Context")));
-        // what E really sends: one row per game action, with how it gets there
+        // what E and Tab really send: one row per game action, with how it gets there
         let rows = key_rows(&m, &foot.keys["E"]);
-        let pick = rows.iter().find(|r| r.kind == RowKind::Action("PICKUP".into())).unwrap();
-        assert_eq!((pick.when.as_str(), &pick.src), ("short press (0-80 ms)", &RowSrc::Hidden { key: "F21".into() }));
         let loot = rows.iter().find(|r| r.kind == RowKind::Action("LOOT".into())).unwrap();
-        assert_eq!(loot.when, "short press (115-195 ms) or hold");
+        assert_eq!((loot.when.as_str(), &loot.src), ("", &RowSrc::Hidden { key: "F22".into() }));
         assert_eq!(rows.iter().filter(|r| r.kind == RowKind::Action("LOOT".into())).count(), 1);
         assert!(rows.iter().any(|r| matches!(r.kind, RowKind::Also(_))));
+        let tab_rows = key_rows(&m, &foot.keys["Tab"]);
+        let pick = tab_rows.iter().find(|r| r.kind == RowKind::Action("PICKUP".into())).unwrap();
+        assert_eq!((pick.when.as_str(), &pick.src), ("short press (0-60 ms)", &RowSrc::Hidden { key: "F21".into() }));
+        let holster = tab_rows.iter().find(|r| matches!(&r.kind, RowKind::Also(v) if v.iter().any(|a| a == "TOGGLE_HOLSTER"))).unwrap();
+        assert_eq!((holster.when.as_str(), &holster.src), ("short press (80-160 ms)", &RowSrc::Hidden { key: "F24".into() }));
         let w = key_rows(&m, &foot.keys["W"]);
         assert!(matches!(&w[0].kind, RowKind::Group { word, .. } if word == "@LS_UP"));
     }

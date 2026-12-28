@@ -484,15 +484,26 @@ mod tests {
 
     #[test]
     fn untouched_old_default_becomes_the_new_one() {
-        match run(first()) {
-            Outcome::Upgraded { text, .. } => assert_eq!(text, payload::INI),
-            other => panic!("{other:?}"),
+        let expected = payload::INI.replace("\r\n", "\n");
+        let archived_076 = *payload::PREVIOUS_INIS
+            .iter()
+            .find(|(name, _)| *name == "076-5716d5a.ini")
+            .expect("076-5716d5a.ini archived");
+        let last = *payload::PREVIOUS_INIS.last().expect("archived defaults");
+        for (name, old) in [payload::PREVIOUS_INIS[0], archived_076, last] {
+            match run(old) {
+                Outcome::Upgraded { text, .. } => assert_eq!(text.replace("\r\n", "\n"), expected, "{name}"),
+                other => panic!("{name}: {other:?}"),
+            }
         }
     }
 
     #[test]
     fn users_changes_stay_and_new_bindings_arrive() {
-        let old = first().replacen("tap_ms = 120", "tap_ms = 90", 1).replacen("\n[foot]\n", "\n[foot]\nF5 = JUMP   # mine\n", 1);
+        let old = first()
+            .replace("\r\n", "\n")
+            .replacen("tap_ms = 120", "tap_ms = 90", 1)
+            .replacen("\n[foot]\n", "\n[foot]\nF5 = JUMP   # mine\n", 1);
         let Outcome::Upgraded { text, kept, .. } = run(&old) else { panic!("not upgraded") };
         let options = bindings(&text, "options");
         assert!(options.contains(&("tap_ms".into(), "90".into())));
@@ -587,7 +598,9 @@ mod tests {
 
     #[test]
     fn repeated_sections_keep_keys_from_both_blocks() {
-        let first_block = first().replacen("\n[foot]\n", "\n[foot]\nF5 = LOOK_BEHIND   # mine\n", 1);
+        let first_block = first()
+            .replace("\r\n", "\n")
+            .replacen("\n[foot]\n", "\n[foot]\nF5 = LOOK_BEHIND   # mine\n", 1);
         let user = format!("{first_block}\n[foot : -]\nF6 = JUMP  # added later\n[native]\nF7 = COVER\n[options]\nvodka = on\n");
         let Outcome::Upgraded { text, .. } = run(&user) else { panic!("not upgraded") };
         for line in ["F5 = LOOK_BEHIND   # mine", "F6 = JUMP  # added later", "F7 = COVER", "vodka = on"] {
