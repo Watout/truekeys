@@ -544,6 +544,9 @@ mod game {
         toggled: Vec<(u16, Vec<Target>)>,
         /// Keys whose `short:` / `hold:` targets are split by press length (tap_hold.rs).
         tap_hold: crate::tap_hold::TapHold,
+        /// Keys with both `short:` `PICKUP` and `TOGGLE_HOLSTER` aliases that saw an `INPUT_PICKUP`
+        /// prompt while held.
+        pickup_seen_keys: Vec<u16>,
         /// The world map (worldmap.rs): open last tick, when the last pan step was, the left
         /// button held on it, how far the mouse moved since (counts), whether that is a drag.
         map_open: bool,
@@ -1064,6 +1067,7 @@ mod game {
                 }
             }
             self.tap_hold.clear();
+            self.pickup_seen_keys.clear();
             self.pressure_toggle.rebind(self.cfg.pressure_key, cfg.pressure_key, self.rings_opened);
             self.interaction_presses.reload(&cfg);
             runtime::INTERACTIONS.configure(&cfg, &self.hashes);
@@ -2198,6 +2202,7 @@ mod game {
         if pad_mode || overlay {
             held.clear();
             k.tap_hold.clear();
+            k.pickup_seen_keys.clear();
         }
         if overlay {
             k.wheel_queue = 0;
@@ -2221,6 +2226,8 @@ mod game {
         runtime::WATCH_INTERACTIONS.store(watch_interactions, Ordering::Relaxed);
         if !watch_interactions {
             runtime::INTERACTIONS.clear();
+            runtime::PICKUP_HINT_MS.store(0, Ordering::Relaxed);
+            k.pickup_seen_keys.clear();
         }
         // The trigger pressure note, once per load into the world.
         // SAFETY: as above.
@@ -2274,6 +2281,7 @@ mod game {
                 k.log.line("TOGGLE all off (state changed)");
             }
             k.tap_hold.clear();
+            k.pickup_seen_keys.clear();
         }
         // The world map (worldmap.rs): movement keys pan it, the wheel zooms it, a left-button drag pans
         // it; a left click without a drag does what [menu] says (accept: a waypoint).
@@ -2504,6 +2512,7 @@ mod game {
                 k.arcade_until_ms = 0;
             }
             k.tap_hold.clear();
+            k.pickup_seen_keys.clear();
             k.toggled.clear();
             k.wheel_queue = 0;
             k.wheel_until = [0; 2];
@@ -2632,6 +2641,7 @@ mod game {
         k.photo.filter_keys(&k.cfg, &mut held);
         if photo != was_photo {
             k.tap_hold.clear();
+            k.pickup_seen_keys.clear();
             k.toggled.clear();
             k.wheel_queue = 0;
             k.wheel_until = [0; 2];
@@ -2675,6 +2685,7 @@ mod game {
             if held.contains(&key) {
                 swallowed.push(key);
                 k.tap_hold.cancel(key);
+                k.pickup_seen_keys.retain(|&c| c != key);
                 held.retain(|&code| code != key);
             }
         }
@@ -2682,6 +2693,7 @@ mod game {
             // In this shop context Q reaches the old Tab binding.
             swallowed.push(0x09);
             k.tap_hold.cancel(0x09);
+            k.pickup_seen_keys.retain(|&c| c != 0x09);
             held.retain(|&code| code != 0x09);
         }
         let picker_was = k.picker_open;
@@ -2835,8 +2847,12 @@ mod game {
                 if flash == Some(c) {
                     return false;
                 }
-                k.cfg.lookup(&chain, c).is_some_and(|ts| k.cfg.holds_wheel(ts))
-                    || k.cfg.keybind.iter().any(|(n, kc)| *kc == c && n == "OPEN_WHEEL_MENU")
+                let targets = k.cfg.lookup(&chain, c);
+                if targets.is_some_and(|ts| k.cfg.holds_wheel(ts)) {
+                    return true;
+                }
+                !targets.is_some_and(crate::tap_hold::uses_short_or_hold)
+                    && k.cfg.keybind.iter().any(|(n, kc)| *kc == c && n == "OPEN_WHEEL_MENU")
             });
         let mut wheel_hold_keys: Vec<u16> = Vec::new();
         if !arcade && !photo && !direct_wheel && !wheel_candidates.is_empty() {
@@ -2851,7 +2867,7 @@ mod game {
                 .collect();
             let (probe_chain, _) = k.cfg.with_held_layers(probe_chain, &pre_layers, &probe_layer_keys);
             for &c in &wheel_candidates {
-                if k.tap_hold.holds_matching(
+                let holds_wheel_target = k.tap_hold.holds_matching(
                     now,
                     k.cfg.hold_ms,
                     focus.is_some(),
@@ -2866,7 +2882,29 @@ mod game {
                         )
                     },
                     |w| k.cfg.target_opens_wheel(w),
-                ) {
+                );
+                let holds_native_wheel = k
+                    .cfg
+                    .keybind
+                    .iter()
+                    .any(|(n, kc)| *kc == c && n == "OPEN_WHEEL_MENU")
+                    && k.tap_hold.is_holding(
+                        c,
+                        now,
+                        k.cfg.hold_ms,
+                        focus.is_some(),
+                        &[c],
+                        |key| k.down.get(&key).copied().unwrap_or(false),
+                        |key| {
+                            crate::picker::route(
+                                &k.cfg,
+                                key,
+                                list_open,
+                                k.interaction_presses.lookup(&k.cfg, &probe_chain, key),
+                            )
+                        },
+                    );
+                if holds_wheel_target || holds_native_wheel {
                     wheel_hold_keys.push(c);
                 }
             }
@@ -3217,26 +3255,52 @@ mod game {
             }
             base_chain
         });
-        let tap_hold_step = k.tap_hold.step(
+        let lookup_tap_hold = |c| {
+            let lookup_chain = match &chain_no_wheel {
+                Some(no_wheel) if wheel_hold_keys.contains(&c) => no_wheel.as_slice(),
+                _ => chain.as_slice(),
+            };
+            crate::picker::route(
+                &k.cfg,
+                c,
+                list_open,
+                k.interaction_presses.lookup(&k.cfg, lookup_chain, c),
+            )
+        };
+        if runtime::pickup_hint_fresh(now) {
+            for &c in &routed_held {
+                if !k.pickup_seen_keys.contains(&c)
+                    && lookup_tap_hold(c).is_some_and(|targets| {
+                        crate::interaction::has_short_pickup_and_holster(&k.cfg, targets)
+                    })
+                {
+                    k.pickup_seen_keys.push(c);
+                }
+            }
+        }
+        let mut tap_hold_step = k.tap_hold.step(
             now,
             k.cfg.hold_ms,
             k.cfg.tap_ms,
             focus.is_some(),
             &routed_held,
             |c| k.down.get(&c).copied().unwrap_or(false),
-            |c| {
-                let lookup_chain = match &chain_no_wheel {
-                    Some(no_wheel) if wheel_hold_keys.contains(&c) => no_wheel.as_slice(),
-                    _ => chain.as_slice(),
-                };
-                crate::picker::route(
-                    &k.cfg,
-                    c,
-                    list_open,
-                    k.interaction_presses.lookup(&k.cfg, lookup_chain, c),
-                )
-            },
+            lookup_tap_hold,
         );
+        if !tap_hold_step.fired.is_empty() {
+            let pickup_active = runtime::pickup_hint_fresh(now)
+                || k.pickup_seen_keys.iter().any(|c| !routed_held.contains(c));
+            crate::interaction::filter_short_pickup_holster(
+                &k.cfg,
+                &mut tap_hold_step.fired,
+                pickup_active,
+            );
+        }
+        if k.tap_hold.is_empty() {
+            k.pickup_seen_keys.clear();
+        } else {
+            k.pickup_seen_keys.retain(|c| routed_held.contains(c));
+        }
         for t in &tap_hold_step.held {
             match &t.what {
                 What::Action(_, Some(id), v) => {
@@ -4664,6 +4728,7 @@ mod game {
                 lr_next: 0,
                 toggled: Vec::new(),
                 tap_hold: crate::tap_hold::TapHold::default(),
+                pickup_seen_keys: Vec::new(),
                 map_open: false,
                 pause_tab: false,
                 map_pan_run: None,
@@ -4883,11 +4948,21 @@ mod game {
 
         pub(super) static INTERACTIONS: crate::interaction::Hints = crate::interaction::Hints::new();
         pub(super) static WATCH_INTERACTIONS: AtomicBool = AtomicBool::new(false);
+        pub(super) static PICKUP_HINT_MS: AtomicU64 = AtomicU64::new(0);
+        const PICKUP_FRESH_MS: u64 = 300;
         static WIDGETS: host::lock::Lock<crate::prompt_widgets::Widgets> =
             host::lock::Lock::new(crate::prompt_widgets::Widgets::new());
 
+        pub(crate) fn pickup_hint_fresh(now: u64) -> bool {
+            let t = PICKUP_HINT_MS.load(Ordering::Relaxed);
+            t != 0 && now.saturating_sub(t) <= PICKUP_FRESH_MS
+        }
+
         pub fn remember_interaction_widget(widget: usize, vtable: usize, token: &str) {
-            if INTERACTIONS.watches(token) || crate::door::hint_token(token) {
+            if INTERACTIONS.watches(token)
+                || crate::door::hint_token(token)
+                || crate::interaction::pickup_hint_token(token)
+            {
                 WIDGETS.lock().remember(widget, vtable);
             }
         }
@@ -4903,6 +4978,9 @@ mod game {
             let mut door = false;
             widgets.visit(host::os::read_memory, |token| {
                 door |= crate::door::hint_token(token);
+                if crate::interaction::pickup_hint_token(token) {
+                    PICKUP_HINT_MS.store(now, Ordering::Relaxed);
+                }
                 INTERACTIONS.observe(token, now);
             });
             Some(door)
@@ -4913,11 +4991,19 @@ mod game {
         }
 
         pub fn note_interaction_hint(token: &str) {
-            INTERACTIONS.observe(token, sys::now_ms());
+            let now = sys::now_ms();
+            if crate::interaction::pickup_hint_token(token) {
+                PICKUP_HINT_MS.store(now, Ordering::Relaxed);
+            }
+            INTERACTIONS.observe(token, now);
         }
 
         pub fn note_interaction_icons(token: &str, ring: bool) {
-            INTERACTIONS.observe_icons(token, sys::now_ms(), ring);
+            let now = sys::now_ms();
+            if crate::interaction::pickup_hint_token(token) {
+                PICKUP_HINT_MS.store(now, Ordering::Relaxed);
+            }
+            INTERACTIONS.observe_icons(token, now, ring);
         }
 
         pub(crate) fn set_shop_hints(tabs: bool, accept: bool, throttle: Option<u16>) {

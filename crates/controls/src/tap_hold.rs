@@ -48,6 +48,36 @@ impl TapHold {
         self.entries.clear();
     }
 
+    #[cfg(not(test))]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Whether `code` has reached (or, for `hold_ms == 0`, is freshly entering) hold state on this
+    /// frame under an active `short:` / `hold:` binding, before [`TapHold::step`] advances state.
+    pub fn is_holding<'a>(
+        &self,
+        code: u16,
+        now: u64,
+        hold_ms: u64,
+        focused: bool,
+        held: &[u16],
+        was_down: impl Fn(u16) -> bool,
+        lookup: impl Fn(u16) -> Option<&'a [Target]>,
+    ) -> bool {
+        if !focused || !held.contains(&code) {
+            return false;
+        }
+        if let Some(e) = self.entries.iter().find(|e| e.code == code) {
+            lookup(code).is_some_and(uses_short_or_hold)
+                && (e.entered_hold || now.saturating_sub(e.pressed_at) >= hold_ms)
+        } else {
+            hold_ms == 0
+                && !was_down(code)
+                && lookup(code).is_some_and(uses_short_or_hold)
+        }
+    }
+
     /// Drops a single key's pending `short:` / `hold:` entry without firing its `short:` target.
     pub fn cancel(&mut self, code: u16) {
         self.entries.retain(|e| e.code != code);

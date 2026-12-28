@@ -45,17 +45,80 @@ impl Hint {
 
 pub(crate) struct Hints(Lock<Vec<Hint>>);
 
+const PICKUP_HASH: u32 = 0xe636_0a8e;
+
 pub(crate) fn token_id(part: &str) -> Option<u32> {
     let name = part
         .trim()
         .trim_start_matches('~')
         .split(['~', '|'])
         .next()?;
-    if let Some(hex) = name.strip_prefix("INPUTHC_0x") {
+    if let Some(hex) = name
+        .strip_prefix("INPUTHC_0x")
+        .or_else(|| name.strip_prefix("INPUTHC_0X"))
+    {
         return u32::from_str_radix(hex, 16).ok();
     }
     name.strip_prefix("INPUT_")?;
     Some(truekeys_host::hash::joaat(name))
+}
+
+/// Whether an interaction HUD token references `INPUT_PICKUP` (plain, wrapped, or JOAAT hash).
+pub fn pickup_hint_token(token: &str) -> bool {
+    token
+        .split(',')
+        .any(|part| token_id(part) == Some(PICKUP_HASH))
+}
+
+fn key_binds_action(cfg: &Config, key: u16, action: &str) -> bool {
+    cfg.keybind
+        .iter()
+        .any(|(name, kc)| *kc == key && name == action)
+}
+
+#[cfg(not(test))]
+pub(crate) fn has_short_pickup_and_holster(cfg: &Config, targets: &[Target]) -> bool {
+    let has_pickup = targets.iter().any(
+        |t| t.short && matches!(t.what, What::Key(pk) if key_binds_action(cfg, pk, "PICKUP")),
+    );
+    has_pickup
+        && targets.iter().any(|t| {
+            t.short
+                && matches!(
+                    t.what,
+                    What::Key(hk)
+                        if key_binds_action(cfg, hk, "TOGGLE_HOLSTER")
+                            && !key_binds_action(cfg, hk, "PICKUP")
+                )
+        })
+}
+
+/// When a `PICKUP` prompt is active and a short press schedules both a `PICKUP` alias key and a
+/// distinct `TOGGLE_HOLSTER` alias key, drop the holster pulse so tapping only picks up.
+pub fn filter_short_pickup_holster(
+    cfg: &Config,
+    fired: &mut Vec<(Target, u64, u64)>,
+    pickup_prompt_active: bool,
+) {
+    if !pickup_prompt_active {
+        return;
+    }
+    let has_pickup = fired
+        .iter()
+        .any(|(t, _, _)| matches!(t.what, What::Key(pk) if key_binds_action(cfg, pk, "PICKUP")));
+    if !has_pickup {
+        return;
+    }
+    let is_distinct_holster = |key: u16| {
+        key_binds_action(cfg, key, "TOGGLE_HOLSTER") && !key_binds_action(cfg, key, "PICKUP")
+    };
+    if !fired
+        .iter()
+        .any(|(t, _, _)| matches!(t.what, What::Key(hk) if is_distinct_holster(hk)))
+    {
+        return;
+    }
+    fired.retain(|(t, _, _)| !matches!(t.what, What::Key(hk) if is_distinct_holster(hk)));
 }
 
 impl Hints {
