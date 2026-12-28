@@ -5,12 +5,14 @@
 //! - `WHL-01` .. `WHL-04`：Tab 点按捡枪与长按开启武器轮盘
 //! - `PKP-01`：INPUT_PICKUP 提示识别与短按 TOGGLE_HOLSTER 抑制
 //! - `GRT-01`：F24 占用时第 5 章格栅切割备用键自动回退
-//! - `INI-01` .. `INI-04`：用户预设配置一致性契约
+//! - `WPN-01` .. `WPN-02`：小刀随身口袋放行与近战槽位排序优先小刀
+//! - `INI-01` .. `INI-05`：用户预设配置一致性契约
 
-use crate::config::{key_code, Config, Pad, Target, What};
+use crate::config::{key_code, Config, Pad, Target, WeaponOp, What};
 use crate::grate;
 use crate::interaction::{filter_short_pickup_holster, pickup_hint_token, Hints, Presses};
 use crate::tap_hold::{uses_short_or_hold, TapHold};
+use crate::weapons::{classify, is_pocket_selectable, Item, Slots, DUAL_USE_KNIFE};
 
 const ACTIONS_TSV: &str = include_str!("../../../data/actions.tsv");
 
@@ -1929,6 +1931,180 @@ fn test_ini_04_native_zero_latency_wheel_and_short_tab_pickup_holster_contract()
         assert!(
             s_rel.fired.is_empty(),
             "INI-04 下长按释放时 step.fired 必须为空（绝不触发 F21 捡枪或 F24 收枪）"
+        );
+    }
+}
+
+// ============================================================================
+// 2.6 WPN-01 / WPN-02 / INI-05: 小刀随身口袋放行与 1..5 武器快捷键契约
+// ============================================================================
+
+/// WPN-01: DUAL_USE_KNIFE (0x7155_CD2C) 与随身口袋工具（望远镜/手电筒/钓鱼竿）纳入不占外挂 6 槽的口袋可选白名单；
+/// 棒球棍、步枪、手枪、零值与未知 hash 必须返回 false。
+#[test]
+fn test_wpn_01_dual_use_knife_and_pocket_gadgets_selectable_whitelist() {
+    assert_eq!(DUAL_USE_KNIFE, 0x7155_CD2C);
+
+    // 1) 正向白名单：望远镜、手电筒、钓鱼竿、随身小刀
+    for (label, hash) in [
+        ("BINOCULARS", 0x316C_3F7E_u32),
+        ("FLASHLIGHT", 0x44E7_75A3_u32),
+        ("FISHING_ROD", 0x6260_CDB7_u32),
+        ("DUAL_USE_KNIFE", DUAL_USE_KNIFE),
+    ] {
+        assert!(
+            is_pocket_selectable(hash),
+            "随身口袋物品 `{label}` ({hash:#010x}) 必须被 is_pocket_selectable 放行返回 true"
+        );
+    }
+
+    // 2) 反向拦截：棒球棍/近身长武器、步枪、手枪、零值及未知 hash 绝不得绕过 Loadout.0[0..6] 校验
+    for (label, hash) in [
+        ("BAT_MELEE", 0x5A1F_4C6E_u32),
+        ("RIFLE", 0x83FE_A5E1_u32),
+        ("PISTOL", 0x32E2_EB0A_u32),
+        ("ZERO", 0x0000_0000_u32),
+        ("UNKNOWN_FF", 0xFFFF_FFFF_u32),
+        ("UNKNOWN_DEAD", 0xDEAD_BEEF_u32),
+    ] {
+        assert!(
+            !is_pocket_selectable(hash),
+            "非口袋白名单武器 `{label}` ({hash:#010x}) 必须返回 false"
+        );
+    }
+}
+
+/// WPN-02: weapon:2 近战槽位排序优先小刀 DUAL_USE_KNIFE（即便存在 hash 更小的棒球棍排在输入前面）：
+/// - 空手态首次 pick(2) 返回 Some(Some(knife))；
+/// - 切回空手 pick(1) 后再按 pick(2) 仍首选 Some(Some(knife))；
+/// - 持枪态（follow_guid 枪械后）首次按 pick(2) 同样直接返回 Some(Some(knife))；
+/// - 手持棒子态（follow_guid(bat.guid) 后）按 pick(2) 切换到 Some(Some(knife))。
+#[test]
+fn test_wpn_02_melee_slot_prioritizes_dual_use_knife_over_smaller_hash_melee() {
+    let mut bat = Item {
+        guid: (0x1001, 0x2001),
+        key: 0,
+        weapon: 0x5A1F_4C6E,
+        ammo: 0,
+        firearm: false,
+        slots: [0, 1, 0, 0, 0, 0],
+        nslots: 2,
+        def40: 0,
+    };
+    bat.key = classify(&bat);
+    assert_eq!(bat.key, 2, "棒球棍应归入 weapon:2 近战槽位");
+
+    let mut knife = Item {
+        guid: (0x9009, 0xA00A),
+        key: 0,
+        weapon: DUAL_USE_KNIFE,
+        ammo: 0,
+        firearm: true,
+        slots: [0, 1, 0, 0, 0, 0],
+        nslots: 2,
+        def40: 0,
+    };
+    knife.key = classify(&knife);
+    assert_eq!(knife.key, 2, "随身小刀应归入 weapon:2 近战槽位");
+    assert!(
+        bat.weapon < knife.weapon,
+        "前置校验：bat 的 weapon hash 确实小于 DUAL_USE_KNIFE"
+    );
+
+    let pistol = Item {
+        guid: (0x3003, 0x4004),
+        key: 3,
+        weapon: 0x32E2_EB0A,
+        ammo: 0,
+        firearm: true,
+        slots: [2, 0, 0, 0, 0, 0],
+        nslots: 1,
+        def40: 0,
+    };
+
+    let mut s = Slots::new();
+    // 故意将 hash 更小且 guid 更小的 bat 放在 knife 前面录入
+    let _ = s.replace(vec![bat, knife, pistol]);
+
+    // 1) 空手初始态首次 pick(2) -> 必须首选小刀
+    let first = s
+        .pick(2)
+        .expect("槽位 2 非空时应返回 Some")
+        .expect("槽位 2 应装备具体近战武器而非空手");
+    assert_eq!(
+        first.guid, knife.guid,
+        "空手态首次 pick(2) 必须首选 DUAL_USE_KNIFE 而非 hash 更小的棒子"
+    );
+    assert_eq!(first.weapon, DUAL_USE_KNIFE);
+
+    // 2) 切到空手 pick(1) 后再次按 pick(2) -> 仍首选小刀
+    assert_eq!(
+        s.pick(1).map(|opt| opt.map(|i| i.guid)),
+        Some(None),
+        "pick(1) 应切回空手 Some(None)"
+    );
+    let after_unarmed = s.pick(2).unwrap().unwrap();
+    assert_eq!(
+        after_unarmed.guid, knife.guid,
+        "切回空手后再按 pick(2) 仍必须首选 DUAL_USE_KNIFE"
+    );
+
+    // 3) 处于持枪态 follow_guid(pistol.guid) 后按 pick(2) -> 直接切出小刀
+    s.follow_guid(pistol.guid);
+    let from_firearm = s.pick(2).unwrap().unwrap();
+    assert_eq!(
+        from_firearm.guid, knife.guid,
+        "持枪态按 pick(2) 必须直接切出 DUAL_USE_KNIFE"
+    );
+
+    // 4) 模拟刚捡起棒子拿在手里 follow_guid(bat.guid) 后按 pick(2) -> 必须切换到小刀
+    s.follow_guid(bat.guid);
+    let from_bat = s.pick(2).unwrap().unwrap();
+    assert_eq!(
+        from_bat.guid, knife.guid,
+        "手持棒子 follow_guid(bat.guid) 后按 pick(2) 必须切换到 DUAL_USE_KNIFE"
+    );
+}
+
+/// INI-05: 数字键 1..6 默认武器槽位映射契约（1->3 副武器, 2->5 长武器, 3->2 小刀, 4->1 空手, 5->4 杂物, 6->6）。
+#[test]
+fn test_ini_05_number_keys_weapon_slot_remapping_contract() {
+    let cfg = parse_clean(
+        r#"
+[foot]
+1 = weapon:3
+2 = weapon:5
+3 = weapon:2
+4 = weapon:1
+5 = weapon:4
+6 = weapon:6
+"#,
+    );
+
+    let foot_chain = cfg.chain("foot", false);
+    for (key_name, expected_slot) in [
+        ("1", 3_u8),
+        ("2", 5_u8),
+        ("3", 2_u8),
+        ("4", 1_u8),
+        ("5", 4_u8),
+        ("6", 6_u8),
+    ] {
+        let targets = cfg
+            .lookup(&foot_chain, vk(key_name))
+            .unwrap_or_else(|| panic!("[foot] 中按键 `{key_name}` 必须存在绑定"));
+        assert_eq!(
+            targets.len(),
+            1,
+            "按键 `{key_name}` 应精确包含单个武器槽位目标"
+        );
+        assert!(
+            !targets[0].tap && !targets[0].short && !targets[0].hold && !targets[0].toggle,
+            "按键 `{key_name}` 的 weapon 绑定不应带有 tap/short/hold/toggle 修饰符"
+        );
+        assert!(
+            matches!(targets[0].what, What::Weapon(WeaponOp::Slot(s)) if s == expected_slot),
+            "按键 `{key_name}` 预期解析为 What::Weapon(WeaponOp::Slot({expected_slot}))"
         );
     }
 }
