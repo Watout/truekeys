@@ -121,9 +121,18 @@ pub fn flight_on_letters(model: &Model, name: &str) -> bool {
 fn flight_native_free(model: &Model, stock: &Model, num: &str, letter: &str) -> bool {
     let mut native = model.native.iter().filter(|b| b.key == num || b.key == letter);
     let Some(b) = native.next() else { return true };
+    let is_stock_release = |m: &Model| {
+        m.native.iter().any(|d| d.key == b.key && d.ctx == b.ctx && !d.generated && d.words == b.words)
+    };
+    let upstream_release = || {
+        crate::payload::PREVIOUS_INIS
+            .iter()
+            .find(|(name, _)| *name == "076-5716d5a.ini")
+            .is_some_and(|(_, text)| is_stock_release(&Model::build(&Doc::parse(text))))
+    };
     native.next().is_none() && b.key == "J" && b.ctx == "foot" && !b.generated
         && b.words == ["MELEE_GRAPPLE_RELEASE"]
-        && stock.native.iter().any(|d| d.key == b.key && d.ctx == b.ctx && !d.generated && d.words == b.words)
+        && (is_stock_release(stock) || upstream_release())
 }
 
 /// One undoable edit in the selected aircraft only. A whole-key swap could move
@@ -293,10 +302,14 @@ mod tests {
     use super::*;
     use crate::editor::ops::key_function;
 
+    fn upstream_ini() -> String {
+        include_str!("../../../config/previous/076-5716d5a.ini").replace("\r\n", "\n")
+    }
+
     #[test]
     fn flight_axes_move_in_one_aircraft_and_back() {
         use crate::editor::model::state;
-        let ini = crate::editor::default_ini().replacen("\n[foot]\n", "\n[foot]\nF11 = JUMP   # mine\n", 1);
+        let ini = upstream_ini().replacen("\n[foot]\n", "\n[foot]\nF11 = JUMP   # mine\n", 1);
         for (name, other) in [("plane", "heli"), ("heli", "plane")] {
             let page = state(name).unwrap();
             let moved = switch_flight_keys(&Doc::parse(&ini), page).unwrap().0;
@@ -316,7 +329,8 @@ mod tests {
 
     #[test]
     fn flight_letters_share_only_the_stock_on_foot_release() {
-        let ini = crate::editor::default_ini();
+        let ini_owned = upstream_ini();
+        let ini = ini_owned.as_str();
         let release = "J = MELEE_GRAPPLE_RELEASE";
         let plane = crate::editor::model::state("plane").unwrap();
         let moved = switch_flight_keys(&Doc::parse(ini), plane).unwrap().0.text();
@@ -340,7 +354,8 @@ mod tests {
 
     #[test]
     fn flight_keys_require_free_destinations_and_the_original_axes() {
-        let ini = crate::editor::default_ini();
+        let ini_owned = upstream_ini();
+        let ini = ini_owned.as_str();
         let plane = crate::editor::model::state("plane").unwrap();
         for text in [
             ini.replace("[plane : vehicle]", "[plane : vehicle]\nL = VEH_HORN"),
@@ -396,7 +411,8 @@ mod tests {
 
     #[test]
     fn gta_preset_on_the_default() {
-        let d = Doc::parse(crate::editor::default_ini());
+        let ini = upstream_ini();
+        let d = Doc::parse(&ini);
         let a = apply("gta", &d, &d).unwrap();
         let skipped: Vec<&String> = a.notes.iter().filter(|n| n.contains("skipped")).collect();
         assert!(skipped.is_empty(), "{skipped:?}");
@@ -410,7 +426,7 @@ mod tests {
         // no syntax problems, and no new pad: lines beyond the file's own lean
         assert!(warnings(&m).iter().all(|w| w.kind != WarnKind::Syntax));
         let pads = |t: &str| t.matches("pad:").count();
-        assert_eq!(pads(&a.doc.text()) - pads(crate::editor::default_ini()), 2);
+        assert_eq!(pads(&a.doc.text()) - pads(&ini), 2);
         // the default preset is the default
         assert_eq!(apply("default", &a.doc, &d).unwrap().doc.text(), d.text());
     }

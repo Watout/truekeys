@@ -44,9 +44,23 @@ pub fn shares_wheel(cfg: &Config, flash: Option<u16>) -> bool {
 fn shared(cfg: &Config, chain: &[usize]) -> Option<u16> {
     let key = single(cfg, "TOGGLE_HOLSTER")?;
     let flash = single(cfg, "GAME_MENU_TAB_LEFT")?;
+    let plain_flash = |t: &crate::config::Target| {
+        !t.tap && !t.toggle && !t.hold && !t.short && t.what == What::Key(flash)
+    };
     match cfg.lookup(chain, key) {
         None if key == flash => Some(key),
-        Some([t]) if !t.tap && !t.toggle && !t.hold && !t.short && t.what == What::Key(flash) => Some(key),
+        Some([t]) if plain_flash(t) => Some(key),
+        None if (0x7C..=0x87).contains(&key) => {
+            // Virtual-key holster (e.g. F24 = TOGGLE_HOLSTER) triggered alongside
+            // plain flash on a single physical key (e.g. [foot] Tab = key:F13 short(...):key:F24).
+            let mut hits = cfg.keys().into_iter().filter(|&phys| {
+                cfg.lookup(chain, phys).is_some_and(|ts| {
+                    ts.iter().any(plain_flash) && ts.iter().any(|t| t.what == What::Key(key))
+                })
+            });
+            let first = hits.next()?;
+            hits.next().is_none().then_some(first)
+        }
         _ => None,
     }
 }
@@ -100,7 +114,11 @@ mod tests {
 
     #[test]
     fn follows_the_current_binding_and_does_not_claim_a_separate_holster_key() {
-        for text in [include_str!("../../../config/truekeys.ini"), CUSTOM] {
+        let current = config(include_str!("../../../config/truekeys.ini"));
+        let tab = key_code("Tab").unwrap();
+        assert_eq!(shared(&current, &current.chain("foot", false)), Some(tab));
+        assert!(shares_wheel(&current, Some(tab)));
+        for text in [include_str!("../../../config/previous/076-5716d5a.ini"), CUSTOM] {
             let cfg = config(text);
             let key = cfg.keybind.iter().find(|(a,_)| a == "TOGGLE_HOLSTER").unwrap().1;
             assert_eq!(shared(&cfg, &cfg.chain("foot", false)), Some(key));

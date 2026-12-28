@@ -68,7 +68,11 @@ pub fn switch(doc: &Doc) -> OpResult {
     }
     let restore = compact(&m);
     let gta = m.native.iter().any(|n| n.key == "J" && n.words == ["VEH_FLY_VERTICAL_FLIGHT_MODE"]);
-    let mut reference = Doc::parse(default_ini());
+    let numpad_base = crate::payload::PREVIOUS_INIS
+        .iter()
+        .find(|(name, _)| *name == "076-5716d5a.ini")
+        .map_or(default_ini(), |(_, text)| *text);
+    let mut reference = Doc::parse(numpad_base);
     if gta {
         reference = apply("gta", &reference, &reference)?.doc;
     }
@@ -162,6 +166,10 @@ pub fn switch(doc: &Doc) -> OpResult {
 mod tests {
     use super::*;
 
+    fn upstream_ini() -> String {
+        include_str!("../../../config/previous/076-5716d5a.ini").replace("\r\n", "\n")
+    }
+
     fn changed(d: &Doc) -> Doc {
         let saved = switch(d).unwrap().0.text();
         let next = Doc::parse(&saved);
@@ -175,7 +183,7 @@ mod tests {
 
     #[test]
     fn a_repeated_pitch_group_follows_the_first_definition() {
-        let stock = default_ini();
+        let stock = upstream_ini();
         for first in [true, false] {
             let extra = "[groups]\n@pitch_down = VEH_HORN\n";
             let src = if first { format!("{extra}{stock}") } else { format!("{stock}\n{extra}") };
@@ -190,7 +198,7 @@ mod tests {
 
     #[test]
     fn legacy_keybind_must_not_shadow_or_duplicate_vehicle_sources() {
-        let stock = Doc::parse(default_ini());
+        let stock = Doc::parse(&upstream_ini());
         let aircraft = state("plane").unwrap();
         for input in [stock.clone(), switch(&stock).unwrap().0] {
             let text = input.text();
@@ -221,7 +229,7 @@ mod tests {
 
     #[test]
     fn shared_vehicle_keys_round_trip_on_both_presets() {
-        let stock = Doc::parse(default_ini());
+        let stock = Doc::parse(&upstream_ini());
         let gta = apply("gta", &stock, &stock).unwrap().doc;
         for (input, fps) in [(&stock, false), (&gta, true)] {
             let out = changed(input);
@@ -255,7 +263,7 @@ mod tests {
 
     #[test]
     fn existing_aircraft_and_other_edits_survive() {
-        let ini = default_ini().replacen("\n[foot]\n", "\n[foot]\nI = JUMP # mine\n", 1).replace('\n', "\r\n");
+        let ini = upstream_ini().replacen("\n[foot]\n", "\n[foot]\nI = JUMP # mine\n", 1).replace('\n', "\r\n");
         changed(&Doc::parse(&ini.replace("J = MELEE_GRAPPLE_RELEASE", "F7 = MELEE_GRAPPLE_RELEASE")));
         let mut before = Doc::parse(&ini);
         for page in ["heli", "plane"] {
@@ -270,7 +278,7 @@ mod tests {
     #[test]
     fn compact_vehicle_resets_must_keep_the_shared_keys_together() {
         use crate::editor::ops::{key_changed, reset_key, swap_keys};
-        let stock = Doc::parse(default_ini());
+        let stock = Doc::parse(&upstream_ini());
         for original in [stock.clone(), apply("gta", &stock, &stock).unwrap().doc] {
             let compact = switch(&original).unwrap().0.text();
             let saved = Doc::parse(&compact);
@@ -293,7 +301,7 @@ mod tests {
     #[test]
     fn vehicle_reset_only_recommends_a_working_restore() {
         use crate::editor::ops::{key_changed, reset_key, set_bind, swap_keys};
-        let stock = Doc::parse(default_ini());
+        let stock = Doc::parse(&upstream_ini());
         let mut manual = stock.clone();
         let m = Model::build(&stock);
         let lean = m.section("vehicle").unwrap().binds.iter().find(|b| b.key == "Num8").unwrap();
@@ -315,7 +323,8 @@ mod tests {
 
     #[test]
     fn conflicting_keys_cancel_the_whole_edit_in_either_direction() {
-        let ini = default_ini();
+        let ini_owned = upstream_ini();
+        let ini = ini_owned.as_str();
         let after = changed(&Doc::parse(ini)).text();
         for text in [ini, &after] {
             for (from, to) in [

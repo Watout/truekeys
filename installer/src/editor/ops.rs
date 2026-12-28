@@ -212,11 +212,22 @@ fn rear_view_key(m: &Model) -> Option<&str> {
 /// Return whether this is the shipped rear-view pair. Only drop its plain
 /// shortcut. A timed or compound binding is a separate user choice.
 fn retire_rear_view_shortcut(d: &mut Doc, from: Option<&str>, to: &str) -> Result<bool, String> {
-    let defaults = Model::build(&Doc::parse(super::default_ini()));
-    let Some(old) = rear_view_key(&defaults) else { return Ok(false) };
-    if from.is_some_and(|key| !key_eq(key, old)) || foot_shortcut(&defaults, old, to).is_none() {
-        return Ok(false);
-    }
+    let find_pair = |ini: &str| -> Option<String> {
+        let m = Model::build(&Doc::parse(ini));
+        let old = rear_view_key(&m)?;
+        if from.is_some_and(|key| !key_eq(key, old)) || foot_shortcut(&m, old, to).is_none() {
+            return None;
+        }
+        Some(old.to_string())
+    };
+    let old = find_pair(super::default_ini()).or_else(|| {
+        crate::payload::PREVIOUS_INIS
+            .iter()
+            .find(|(name, _)| *name == "076-5716d5a.ini")
+            .and_then(|(_, text)| find_pair(text))
+    });
+    let Some(old) = old else { return Ok(false) };
+    let old = old.as_str();
     let current = Model::build(d);
     if let Some(idx) = foot_shortcut(&current, old, to) {
         if fallback_binds(&current, st("foot")?, to) {
@@ -1321,6 +1332,10 @@ mod tests {
         Doc::parse(crate::editor::default_ini())
     }
 
+    fn upstream_def() -> Doc {
+        Doc::parse(include_str!("../../../config/previous/076-5716d5a.ini"))
+    }
+
     fn native_line(d: &Doc, key: &str, word: &str) -> Option<String> {
         Model::build(d).native.iter().find(|n| n.key == key && n.words.iter().any(|w| w == word)).map(|n| d.lines[n.idx].raw.clone())
     }
@@ -1534,7 +1549,7 @@ mod tests {
     #[test]
     fn a_custom_middle_button_or_an_earlier_route_stays_intact() {
         for value in ["hold:key:C", "key:C key:T", "key:J", ""] {
-            let input = set_bind(&def(), "foot", "Mouse3", value).unwrap().0;
+            let input = set_bind(&upstream_def(), "foot", "Mouse3", value).unwrap().0;
             let moved = move_word(&input, "C", "Mouse3", "LOOK_BEHIND").unwrap().0;
             assert_eq!(route(&moved, "foot", "Mouse3"), route(&input, "foot", "Mouse3"));
         }
@@ -1585,7 +1600,7 @@ mod tests {
     #[test]
     fn shared_foot_views_keep_ordinary_foot_interactions_filtered() {
         let d = def();
-        for key in ["G", "H"] {
+        for key in ["Mouse5", "Mouse4"] {
             assert!(!rows_of(&d, "foot", key).is_empty());
             for page in ["parachute", "lockpick"] {
                 assert!(rows_of(&d, page, key).is_empty(), "{page} exposed {key}");
@@ -1599,7 +1614,7 @@ mod tests {
 
     #[test]
     fn native_picker_keeps_the_dedicated_helper_and_its_route() {
-        let input = def();
+        let input = upstream_def();
         for page in ["foot", "parachute", "lockpick"] {
             let moved = add_action(&input, page, "Mouse4", "SPECIAL_ABILITY", AddTo::Native).unwrap().0;
             focus_moved(&moved, page);
@@ -1624,7 +1639,7 @@ mod tests {
 
     #[test]
     fn resetting_aircraft_pitch_keeps_custom_lean_in_shared_vehicles() {
-        let default = def();
+        let default = upstream_def();
         for (state, source, destination, axis) in [("plane", "Num8", "I", "UP"), ("heli", "Num5", "K", "DOWN")] {
             let shared = format!("{source} = VEH_HORN   # custom vehicle");
             let custom = Doc::parse(&default.text().replacen(&format!("{source} = pad:LS_{axis}"), &shared, 1));
@@ -1739,7 +1754,7 @@ mod tests {
     #[test]
     fn parachute_and_lockpick_roundtrip_both_interaction_paths() {
         for st in ["parachute","lockpick"] {
-            let input=def();
+            let input=upstream_def();
             let (moved,_)=swap_keys(&input,st,"CapsLock","Mouse4").unwrap();
             focus_moved(&moved,st);
             for native in [false,true] {
@@ -1753,7 +1768,7 @@ mod tests {
     }
     #[test]
     fn saved_foot_override_beats_common_in_specialised_views() {
-        let input=def();
+        let input=upstream_def();
         let (d,_,_)=move_native_words(&input,"CapsLock","Mouse4",&["SPECIAL_ABILITY".into()]).unwrap();
         let d=set_bind(&set_bind(&d,"foot","CapsLock","").unwrap().0,"foot","Mouse4","key:F14").unwrap().0;
         for st in ["parachute","lockpick"] {
@@ -1810,7 +1825,7 @@ mod tests {
 
     #[test]
     fn resetting_an_aim_row_restores_the_occupied_key_and_preserves_wheel_taps() {
-        let stock = def();
+        let stock = upstream_def();
         for (from, action, to) in [
             ("X", "SWITCH_SHOULDER", "V"), ("V", "ACCURATE_AIM", "X"),
             ("X", "SWITCH_SHOULDER", "WheelUp"), ("V", "ACCURATE_AIM", "WheelUp"),
@@ -1864,7 +1879,7 @@ mod tests {
 
     #[test]
     fn resetting_split_pickup_removes_just_the_moved_tap() {
-        let stock = def();
+        let stock = upstream_def();
         for key in ["U", "Mouse4"] {
             let row = rows_of(&stock, "foot", "E").into_iter().find(|r| r.kind == RowKind::Action("PICKUP".into())).unwrap();
             let moved = move_row(&stock, "foot", "E", &row, key).unwrap().0;
@@ -1966,7 +1981,7 @@ mod tests {
 
     #[test]
     fn release_can_move_without_moving_reload_or_grab() {
-        let stock = def();
+        let stock = upstream_def();
         let release = control(&stock, "foot", "J", "Melee grapple release");
         let (moved, _) = move_control(&stock, "foot", &release, "J", "F6").unwrap();
         let reopened = Doc::parse(&moved.text());
@@ -1992,7 +2007,8 @@ mod tests {
         // moving part of a line splits it
         let (d3, _, n) = move_native_words(&d, "LShift", "K", &["VEH_PUSHBIKE_SPRINT_ALT".into()]).unwrap();
         assert_eq!(n, 1);
-        assert!(native_line(&d3, "LShift", "SPRINT").unwrap().starts_with("LShift = SPRINT   #"));
+        let shift_line = native_line(&d3, "LShift", "SPRINT").unwrap();
+        assert!(shift_line.starts_with("LShift = SPRINT ") && !shift_line.contains("VEH_PUSHBIKE_SPRINT_ALT"));
         assert_eq!(native_line(&d3, "K", "VEH_PUSHBIKE_SPRINT_ALT").as_deref(), Some("K = VEH_PUSHBIKE_SPRINT_ALT"));
     }
 
@@ -2073,20 +2089,20 @@ mod tests {
         // the aim key on foot only; the pressure meter in vehicles too, not in menus
         assert!(opt(&rows_of(&d, "foot", "Mouse2"), "aim_key").is_some());
         assert!(opt(&rows_of(&d, "car", "Mouse2"), "aim_key").is_none());
-        assert!(opt(&rows_of(&d, "car", "LAlt"), "pressure_key").is_some());
-        assert!(opt(&rows_of(&d, "menu", "LAlt"), "pressure_key").is_none());
+        assert!(opt(&rows_of(&d, "car", "Slash"), "pressure_key").is_some());
+        assert!(opt(&rows_of(&d, "menu", "Slash"), "pressure_key").is_none());
         // moved, taken off and given a key again
         let aim = opt(&rows_of(&d, "foot", "Mouse2"), "aim_key").unwrap();
         let (d2, _) = move_row(&d, "foot", "Mouse2", &aim, "Mouse4").unwrap();
         assert_eq!(Model::build(&d2).option("aim_key"), Some("Mouse4"));
         assert!(opt(&rows_of(&d2, "aim", "Mouse4"), "aim_key").is_some());
-        let meter = opt(&rows_of(&d, "foot", "LAlt"), "pressure_key").unwrap();
-        let (d3, _) = remove_row(&d, "foot", "LAlt", &meter).unwrap();
+        let meter = opt(&rows_of(&d, "foot", "Slash"), "pressure_key").unwrap();
+        let (d3, _) = remove_row(&d, "foot", "Slash", &meter).unwrap();
         assert_eq!(Model::build(&d3).option("pressure_key"), Some(""));
         let (d4, _) = set_option(&d3, "options", "pressure_key", "CapsLock").unwrap();
         assert!(opt(&rows_of(&d4, "boat", "CapsLock"), "pressure_key").is_some());
         // a whole-key swap and a reset take it along / back
-        let (d5, _) = swap_keys(&d, "foot", "LAlt", "RAlt").unwrap();
+        let (d5, _) = swap_keys(&d, "foot", "Slash", "RAlt").unwrap();
         assert_eq!(Model::build(&d5).option("pressure_key"), Some("RAlt"));
         let (d6, _) = reset_key(&d2, &d, "foot", "Mouse2").unwrap();
         assert_eq!(Model::build(&d6).option("aim_key"), Some("Mouse2"));
@@ -2300,13 +2316,13 @@ mod tests {
         // a group word moves with its timing; the old key keeps nothing of it
         let w = rows_of(&d, "foot", "W");
         // one of the controller button's other actions moves alone, to a [native] line of its own
-        let also = Row { kind: RowKind::Action("TOGGLE_HOLSTER".into()), src: RowSrc::Native, when: String::new(), cat: crate::editor::labels::Category::Action };
+        let also = Row { kind: RowKind::Action("OPEN_VEHICLE_TRUNK_MENU".into()), src: RowSrc::Native, when: String::new(), cat: crate::editor::labels::Category::Action };
         let (d7, _) = move_row(&d, "foot", "Tab", &also, "K").unwrap();
         let m7 = Model::build(&d7);
-        assert!(m7.native.iter().any(|n| n.key == "K" && !n.generated && n.words == ["TOGGLE_HOLSTER"]));
-        assert!(m7.native.iter().any(|n| n.key == "Tab" && n.generated && n.words.contains(&"PREV_CAMERA".to_string()) && !n.words.contains(&"TOGGLE_HOLSTER".to_string())));
+        assert!(m7.native.iter().any(|n| n.key == "K" && !n.generated && n.words == ["OPEN_VEHICLE_TRUNK_MENU"]));
+        assert!(m7.native.iter().any(|n| n.key == "Tab" && n.generated && n.words.contains(&"PREV_CAMERA".to_string()) && !n.words.contains(&"OPEN_VEHICLE_TRUNK_MENU".to_string())));
         let (d8, _) = remove_row(&d, "foot", "Tab", &also).unwrap();
-        assert!(!Model::build(&d8).native.iter().any(|n| n.words.contains(&"TOGGLE_HOLSTER".to_string())));
+        assert!(!Model::build(&d8).native.iter().any(|n| n.words.contains(&"OPEN_VEHICLE_TRUNK_MENU".to_string())));
         let (d6, _) = move_row(&d, "foot", "W", &w[0], "Up").unwrap();
         assert!(matches!(&rows_of(&d6, "foot", "Up")[0].kind, RowKind::Group { word, .. } if word == "@LS_UP"));
         assert!(!rows_of(&d6, "foot", "W").iter().any(|x| matches!(x.kind, RowKind::Group { .. })));
@@ -2318,7 +2334,7 @@ mod tests {
         let (d2, _) = swap_keys(&d, "foot", "Space", "LCtrl").unwrap();
         assert_eq!(key_function(&d2, "foot", "LCtrl").as_deref(), Some("Jump"));
         assert_eq!(key_function(&d2, "foot", "Space").as_deref(), Some("Duck"));
-        assert!(!Model::build(&d2).keys_seen.contains("F24"));
+        assert_eq!(Model::build(&d2).keys_seen, Model::build(&d).keys_seen);
         // back again: the same functions where they were
         let (d3, _) = swap_keys(&d2, "foot", "Space", "LCtrl").unwrap();
         assert_eq!(key_function(&d3, "foot", "Space").as_deref(), Some("Jump"));

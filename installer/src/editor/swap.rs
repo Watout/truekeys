@@ -227,7 +227,10 @@ pub(super) fn check_legacy(before: &Doc, after: &Doc, selected: Option<(&str, &[
 /// runtime would read from the live file after any native lines were copied.
 fn live_conflict(current: &str, live: &str, added: &[String], removed: &[String]) -> bool {
     use crate::{config::Config, grate};
-    let special = |s: &str| s.contains("keybind") || s.contains("rebind") || s.contains("24");
+    let special = |s: &str| {
+        s.contains("keybind") || s.contains("rebind") || s.contains("24")
+            || s.to_ascii_lowercase().contains("pause")
+    };
     let (old_locks, new_locks) = (vehicle_locks(removed), vehicle_locks(added));
     if old_locks == new_locks && !special(current) && !special(live) { return false; }
     let (a, _) = Config::parse(current);
@@ -237,7 +240,7 @@ fn live_conflict(current: &str, live: &str, added: &[String], removed: &[String]
         ["vehicle", "car", "motorbike", "bicycle", "boat", "passenger", "heli", "plane"]
             .iter().any(|state| reply_route(&a, state, key) != reply_route(&b, state, key))
     }) { return true; }
-    let changed = grate::available(&a, &a.keys()) != grate::available(&b, &b.keys());
+    let changed = grate::pick_source(&a, &a.keys()) != grate::pick_source(&b, &b.keys());
     if !changed && a.keybind == b.keybind { return false; }
     let old = sources(&a);
     if a.keybind != b.keybind && old != sources(&b) { return true; }
@@ -447,7 +450,7 @@ mod tests {
             assert_eq!((closed.write.as_str(), closed.staged), (target, None));
 
             let other = current.replace("aim_key = Mouse2", "aim_key = Mouse4");
-            let edited = other.replace("J = MELEE_GRAPPLE_RELEASE", "F7 = MELEE_GRAPPLE_RELEASE");
+            let edited = other.replace("N = PHONE", "F7 = PHONE");
             let plan = plan_swap(Some(current), &edited, true);
             assert_eq!(plan.write, other);
             assert_eq!(plan.staged, Some(edited));
