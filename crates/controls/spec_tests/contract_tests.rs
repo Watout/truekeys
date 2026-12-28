@@ -6,7 +6,7 @@
 //! - `PKP-01`：INPUT_PICKUP 提示识别与短按 TOGGLE_HOLSTER 抑制
 //! - `GRT-01`：F24 占用时第 5 章格栅切割备用键自动回退
 //! - `WPN-01` .. `WPN-02`：小刀随身口袋放行与近战槽位排序优先小刀
-//! - `INI-01` .. `INI-05`：用户预设配置一致性契约
+//! - `INI-01` .. `INI-06`：用户预设与仓库默认配置一致性契约
 
 use crate::config::{key_code, Config, Pad, Target, WeaponOp, What};
 use crate::grate;
@@ -2107,4 +2107,214 @@ fn test_ini_05_number_keys_weapon_slot_remapping_contract() {
             "按键 `{key_name}` 预期解析为 What::Weapon(WeaponOp::Slot({expected_slot}))"
         );
     }
+}
+
+/// INI-06: 仓库默认 config/truekeys.ini 完整契约：
+/// 1) 零告警解析，保持 vodka = off、sensitivity = 1.0、pressure_key = Slash 且完整保留 17 个新版配置项；
+/// 2) 端到端满足 INI-04（Tab 零延迟轮盘 + 短按 F21/F24、grate 自动回退 Pause 0x13）与 INI-05（1..6 武器槽位）；
+/// 3) 关键自定义键位（[foot] E/Mouse5/Mouse4/LAlt、[aim] V/Wheel/Mouse3/X、[melee] R/X、[heli]/[plane] WASD+LShift/LCtrl+Q/E+J+Grave、[car]/[motorbike] LShift/LCtrl）。
+#[test]
+fn test_ini_06_shipped_default_config_contract() {
+    let raw = include_str!("../../../config/truekeys.ini");
+    let (cfg, notes) = Config::parse(raw);
+    assert!(
+        notes.is_empty(),
+        "INI-06: 仓库默认 config/truekeys.ini 必须零告警解析，实际告警: {notes:?}"
+    );
+
+    // 1) 核心开关与 17 个新版配置项保留检查
+    assert!(!cfg.vodka, "INI-06: 默认配置必须保持 vodka = off");
+    assert!(
+        (cfg.mouse.sensitivity - 1.0).abs() < 1e-6,
+        "INI-06: 默认配置必须保持 sensitivity = 1.0"
+    );
+    assert_eq!(
+        cfg.pressure_key,
+        Some(vk("Slash")),
+        "INI-06: 默认配置 pressure_key 必须为 Slash"
+    );
+    assert_eq!(cfg.plane_look_key, Some(vk("Mouse3")));
+    assert!(!cfg.car_throttle.enabled);
+    assert!((cfg.mouse.arcade_aim_sensitivity - 1.0).abs() < 1e-6);
+    assert!(cfg.mouse.arcade_aim_position);
+    assert!((cfg.mouse.arcade_aim_deadzone - 0.12).abs() < 1e-6);
+    assert_eq!(cfg.mouse.arcade_aim_smoothing, 35);
+    assert!((cfg.mouse.arcade_stick_wobble - 1.0).abs() < 1e-6);
+    assert_eq!(cfg.mouse.arcade_fire_key, Some(vk("Mouse1")));
+    assert!(!cfg.mouse.arcade_twinshooter_crosshair);
+    assert!(!cfg.mouse.arcade_aim_log);
+    assert!(!cfg.mouse.plane_steer);
+    assert!((cfg.mouse.plane_sensitivity - 1.0).abs() < 1e-6);
+    assert!((cfg.mouse.phone_scroll_strength - 1.0).abs() < 1e-6);
+
+    for opt_name in [
+        "plane_look_key",
+        "car_throttle_enabled",
+        "car_throttle_start",
+        "car_throttle_end",
+        "car_throttle_time",
+        "car_throttle_decay",
+        "arcade_aim_sensitivity",
+        "arcade_aim_mode",
+        "arcade_aim_deadzone",
+        "arcade_aim_smoothing",
+        "arcade_stick_wobble",
+        "arcade_fire_key",
+        "arcade_twinshooter",
+        "arcade_aim_log",
+        "plane_steer",
+        "plane_sensitivity",
+        "phone_scroll_strength",
+    ] {
+        assert!(
+            raw.lines()
+                .any(|l| l.trim_start().starts_with(&format!("{opt_name} ="))),
+            "INI-06: 仓库默认 config/truekeys.ini 必须保留配置项 `{opt_name}`"
+        );
+    }
+
+    // 2) INI-04 原生零延迟轮盘 + 短按 Tab F21/F24 + grate 自动回退 Pause (0x13)
+    let tab = vk("Tab");
+    let f13 = vk("F13");
+    let f21 = vk("F21");
+    let f22 = vk("F22");
+    let f24 = vk("F24");
+
+    let has_native = |act: &str, key_name: &str| {
+        let k = vk(key_name);
+        cfg.keybind.iter().any(|(a, code)| a == act && *code == k)
+    };
+    assert!(has_native("OPEN_WHEEL_MENU", "Tab"));
+    assert!(has_native("ID_34B", "Tab"));
+    assert!(has_native("PICKUP", "F21"));
+    assert!(has_native("TOGGLE_HOLSTER", "F24"));
+    assert!(has_native("FRONTEND_LB", "F13"));
+    assert!(has_native("GAME_MENU_TAB_LEFT", "F13"));
+
+    let keys = cfg.keys();
+    assert_eq!(
+        grate::pick_source(&cfg, &keys),
+        Some(grate::FALLBACK_SOURCE),
+        "INI-06: F24 绑定 TOGGLE_HOLSTER 后 grate::pick_source 必须自动回退 Pause (0x13)"
+    );
+
+    let foot = cfg.chain("foot", false);
+    let foot_tab = cfg.lookup(&foot, tab).expect("[foot] Tab 必须存在绑定");
+    assert!(foot_tab.iter().any(|t| !t.short && !t.hold && !t.tap && t.what == What::Key(f13)));
+    assert!(foot_tab.iter().any(|t| t.short && t.window == (0, 60) && t.what == What::Key(f21)));
+    assert!(foot_tab.iter().any(|t| t.short && t.window == (80, 160) && t.what == What::Key(f24)));
+
+    // INI-05 1..6 武器槽位映射
+    for (key_name, expected_slot) in [("1", 3_u8), ("2", 5), ("3", 2), ("4", 1), ("5", 4), ("6", 6)] {
+        let targets = cfg.lookup(&foot, vk(key_name)).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert!(matches!(targets[0].what, What::Weapon(WeaponOp::Slot(s)) if s == expected_slot));
+    }
+
+    // 3) 关键自定义键位断言
+    // [foot] E = key:F22, Mouse5/Mouse4 互动, LAlt 切人
+    let foot_e = cfg.lookup(&foot, vk("E")).unwrap();
+    assert_eq!(foot_e.len(), 1);
+    assert_eq!(foot_e[0].what, What::Key(f22));
+    assert!(cfg
+        .lookup(&foot, vk("Mouse5"))
+        .unwrap()
+        .iter()
+        .any(|t| matches!(&t.what, What::Action(a, _, _) if a == "INTERACT_LOCKON_POS")));
+    assert!(cfg
+        .lookup(&foot, vk("Mouse4"))
+        .unwrap()
+        .iter()
+        .any(|t| matches!(&t.what, What::Action(a, _, _) if a == "INTERACT_LOCKON_NEG")));
+    assert!(cfg
+        .lookup(&foot, vk("LAlt"))
+        .unwrap()
+        .iter()
+        .any(|t| matches!(&t.what, What::Action(a, _, _) if a == "SHOW_SWITCH_CHARACTER")));
+
+    // [aim : -] V = key:F16, WheelUp/WheelDown 缩放 + tap:key:F19, Mouse3 = TAG_TARGET, X = (空)
+    let aim = cfg.chain("foot", true);
+    let aim_v = cfg.lookup(&aim, vk("V")).unwrap();
+    assert_eq!(aim_v.len(), 1);
+    assert_eq!(aim_v[0].what, What::Key(vk("F16")));
+    assert!(cfg.lookup(&aim, vk("X")).unwrap().is_empty());
+    assert!(cfg
+        .lookup(&aim, vk("Mouse3"))
+        .unwrap()
+        .iter()
+        .any(|t| matches!(&t.what, What::Action(a, _, _) if a == "TAG_TARGET")));
+    for (wheel, zoom_key) in [("WheelUp", "F17"), ("WheelDown", "F18")] {
+        let wt = cfg.lookup(&aim, vk(wheel)).unwrap();
+        assert!(wt.iter().any(|t| t.what == What::Key(vk(zoom_key))));
+        assert!(wt.iter().any(|t| t.tap && t.what == What::Key(vk("F19"))));
+    }
+
+    // [melee : -] 屏蔽 R = 与 X =
+    let melee = cfg.with_layer(foot.clone(), "melee");
+    assert!(cfg.lookup(&melee, vk("R")).unwrap().is_empty());
+    assert!(cfg.lookup(&melee, vk("X")).unwrap().is_empty());
+
+    // [heli] / [plane] 飞行控制（WASD + LShift/LCtrl + Q/E + J + Grave）
+    assert!(has_native("VEH_FLY_THROTTLE_UP", "LShift"));
+    assert!(has_native("VEH_PLANE_THROTTLE_UP", "LShift"));
+    assert!(has_native("VEH_FLY_THROTTLE_DOWN", "LCtrl"));
+    assert!(has_native("VEH_PLANE_THROTTLE_DOWN", "LCtrl"));
+    assert!(has_native("VEH_FLY_YAW_LEFT", "Q"));
+    assert!(has_native("VEH_PLANE_YAW_LEFT", "Q"));
+    assert!(has_native("VEH_FLY_YAW_RIGHT", "E"));
+    assert!(has_native("VEH_PLANE_YAW_RIGHT", "E"));
+    assert!(has_native("VEH_FLY_VERTICAL_FLIGHT_MODE", "J"));
+    for state in ["heli", "plane"] {
+        let chain = cfg.chain(state, false);
+        assert!(cfg
+            .lookup(&chain, vk("W"))
+            .unwrap()
+            .iter()
+            .any(|t| matches!(&t.what, What::Action(a, _, v) if a == "VEH_FLY_PITCH_UD" && *v < 0.0)));
+        assert!(cfg
+            .lookup(&chain, vk("S"))
+            .unwrap()
+            .iter()
+            .any(|t| matches!(&t.what, What::Action(a, _, v) if a == "VEH_FLY_PITCH_UD" && *v > 0.0)));
+        assert!(cfg
+            .lookup(&chain, vk("A"))
+            .unwrap()
+            .iter()
+            .any(|t| matches!(&t.what, What::Action(a, _, v) if a == "VEH_FLY_ROLL_LR" && *v < 0.0)));
+        assert!(cfg
+            .lookup(&chain, vk("D"))
+            .unwrap()
+            .iter()
+            .any(|t| matches!(&t.what, What::Action(a, _, v) if a == "VEH_FLY_ROLL_LR" && *v > 0.0)));
+        assert!(cfg
+            .lookup(&chain, vk("Grave"))
+            .unwrap()
+            .iter()
+            .any(|t| t.toggle && matches!(&t.what, What::Layer(l) if l == "radio")));
+    }
+
+    // [car] LShift/LCtrl 机械臂, [motorbike] LShift/LCtrl 重心俯仰
+    let car = cfg.chain("car", false);
+    assert!(cfg
+        .lookup(&car, vk("LShift"))
+        .unwrap()
+        .iter()
+        .any(|t| matches!(&t.what, What::Action(a, _, v) if a == "VEH_ARTICULATED_ARM_MOVE_UD" && *v < 0.0)));
+    assert!(cfg
+        .lookup(&car, vk("LCtrl"))
+        .unwrap()
+        .iter()
+        .any(|t| matches!(&t.what, What::Action(a, _, v) if a == "VEH_ARTICULATED_ARM_MOVE_UD" && *v > 0.0)));
+
+    let bike = cfg.chain("motorbike", false);
+    assert!(cfg
+        .lookup(&bike, vk("LShift"))
+        .unwrap()
+        .iter()
+        .any(|t| matches!(t.what, What::Pad(Pad::LeftStick(_, y)) if y < 0.0)));
+    assert!(cfg
+        .lookup(&bike, vk("LCtrl"))
+        .unwrap()
+        .iter()
+        .any(|t| matches!(t.what, What::Pad(Pad::LeftStick(_, y)) if y > 0.0)));
 }
