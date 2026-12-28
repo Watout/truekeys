@@ -2,13 +2,14 @@
 //!
 //! 覆盖规则编号：
 //! - `RLD-01` .. `RLD-04`：持枪按 R 全程抑制附加近战打车
-//! - `WHL-01` .. `WHL-03`：Tab 点按捡枪与长按开启武器轮盘
+//! - `WHL-01` .. `WHL-04`：Tab 点按捡枪与长按开启武器轮盘
+//! - `PKP-01`：INPUT_PICKUP 提示识别与短按 TOGGLE_HOLSTER 抑制
 //! - `GRT-01`：F24 占用时第 5 章格栅切割备用键自动回退
-//! - `INI-01` .. `INI-03`：用户预设配置一致性契约
+//! - `INI-01` .. `INI-04`：用户预设配置一致性契约
 
 use crate::config::{key_code, Config, Pad, Target, What};
 use crate::grate;
-use crate::interaction::{Hints, Presses};
+use crate::interaction::{filter_short_pickup_holster, pickup_hint_token, Hints, Presses};
 use crate::tap_hold::{uses_short_or_hold, TapHold};
 
 const ACTIONS_TSV: &str = include_str!("../../../data/actions.tsv");
@@ -113,7 +114,7 @@ E = tap:HUD_QUICK_SELECT_NEXT_ITEM
 #[test]
 fn test_rld_01_armed_reload_suppresses_melee_alias_across_entire_hold_lifecycle() {
     let cfg = parse_clean(&standard_rld_ini(220));
-    let mut hints = Hints::new();
+    let hints = Hints::new();
     hints.configure(&cfg, &action_hashes());
     let mut presses = Presses::default();
 
@@ -186,7 +187,7 @@ fn test_rld_01_armed_reload_short_release_and_zero_hold_ms_boundary() {
     // 1) 常规 hold_ms = 220 下，< hold_ms 短按松开不补发 tap
     {
         let cfg = parse_clean(&standard_rld_ini(220));
-        let mut hints = Hints::new();
+        let hints = Hints::new();
         hints.configure(&cfg, &action_hashes());
         let mut presses = Presses::default();
         let r = vk("R");
@@ -211,7 +212,7 @@ fn test_rld_01_armed_reload_short_release_and_zero_hold_ms_boundary() {
     {
         let cfg = parse_clean(&standard_rld_ini(0));
         assert_eq!(cfg.hold_ms, 0);
-        let mut hints = Hints::new();
+        let hints = Hints::new();
         hints.configure(&cfg, &action_hashes());
         let mut presses = Presses::default();
         let r = vk("R");
@@ -249,7 +250,7 @@ fn test_rld_01_armed_reload_short_release_and_zero_hold_ms_boundary() {
 #[test]
 fn test_rld_02_carry_reload_across_state_return_and_subsequent_repress() {
     let cfg = parse_clean(&standard_rld_ini(220));
-    let mut hints = Hints::new();
+    let hints = Hints::new();
     hints.configure(&cfg, &action_hashes());
     let mut presses = Presses::default();
 
@@ -1290,5 +1291,644 @@ fn test_ini_03_user_preset_config_foot_tab_short_pickup_and_long_wheel() {
         );
         assert!(rel.held.is_empty());
         assert!(rel.fired.is_empty());
+    }
+}
+
+// ============================================================================
+// 2.5 WHL-04 / PKP-01 / INI-04: 原生零延迟轮盘与短按捡枪/掏收枪互斥分流契约
+// ============================================================================
+
+fn zero_latency_wheel_ini(hold_ms: u64) -> String {
+    format!(
+        r#"
+[options]
+aim_key = Mouse2
+tap_ms = 120
+hold_ms = {hold_ms}
+
+[native]
+Tab = OPEN_WHEEL_MENU ID_34B
+Tab = HUD_QUICK_SELECT_AUDIO_VOLUME_DECREASE
+F21 = PICKUP
+F24 = TOGGLE_HOLSTER
+F13 = FRONTEND_LB GAME_MENU_TAB_LEFT
+
+[common]
+Tab = key:F13
+
+[foot]
+Tab = key:F13 short(0-60):key:F21 short(80-160):key:F24
+
+[wheel : -]
+Q = tap:HUD_QUICK_SELECT_PREV_ITEM
+E = tap:HUD_QUICK_SELECT_NEXT_ITEM
+"#
+    )
+}
+
+/// WHL-04: TapHold::is_holding 在原生 OPEN_WHEEL_MENU 物理键叠加 short: 时的零帧延迟激活与全边界契约：
+/// - focused == false 或 !held.contains(&code) 返回 false；
+/// - elapsed < hold_ms 返回 false；elapsed == hold_ms 同帧在调用 step 前立即返回 true；elapsed > hold_ms 持续返回 true；松开返回 false；
+/// - hold_ms == 0 且 !was_down(code) 新按下当帧返回 true，而 was_down(code) == true 返回 false；
+/// - lookup(code) 切换为非 uses_short_or_hold 时返回 false。
+#[test]
+fn test_whl_04_taphold_is_holding_zero_latency_and_boundaries() {
+    let cfg = parse_clean(
+        r#"
+[options]
+tap_ms = 120
+hold_ms = 220
+
+[native]
+Tab = OPEN_WHEEL_MENU ID_34B
+F21 = PICKUP
+F24 = TOGGLE_HOLSTER
+F13 = FRONTEND_LB GAME_MENU_TAB_LEFT
+
+[common]
+Tab = key:F13
+
+[foot]
+Tab = key:F13 short(0-60):key:F21 short(80-160):key:F24
+
+[vehicle]
+Tab = key:F13
+"#,
+    );
+
+    let tab = vk("Tab");
+    let e_key = vk("E");
+    let foot_chain = cfg.chain("foot", false);
+    let vehicle_chain = cfg.chain("vehicle", false);
+
+    assert!(uses_short_or_hold(cfg.lookup(&foot_chain, tab).unwrap()));
+    assert!(!uses_short_or_hold(
+        cfg.lookup(&vehicle_chain, tab).unwrap()
+    ));
+
+    // ---- 1. 常规 hold_ms = 220 全生命周期与焦点/在押/状态切换边界 ----
+    {
+        let mut th = TapHold::default();
+        let t0 = 1_000_u64;
+
+        // 新按下当帧 (elapsed = 0 < 220)
+        assert!(
+            !th.is_holding(tab, t0, cfg.hold_ms, true, &[tab], |_| false, |k| {
+                cfg.lookup(&foot_chain, k)
+            }),
+            "hold_ms > 0 时新按下当帧 (0ms) is_holding 必须为 false"
+        );
+        // focused == false -> false
+        assert!(!th.is_holding(
+            tab,
+            t0,
+            cfg.hold_ms,
+            false,
+            &[tab],
+            |_| false,
+            |k| cfg.lookup(&foot_chain, k),
+        ));
+        // !held.contains(&tab) -> false
+        assert!(!th.is_holding(
+            tab,
+            t0,
+            cfg.hold_ms,
+            true,
+            &[e_key],
+            |_| false,
+            |k| cfg.lookup(&foot_chain, k),
+        ));
+
+        let _ = th.step(t0, cfg.hold_ms, cfg.tap_ms, true, &[tab], |_| false, |k| {
+            cfg.lookup(&foot_chain, k)
+        });
+
+        // elapsed = hold_ms - 1 -> false
+        let t_pre = t0 + cfg.hold_ms - 1;
+        assert!(
+            !th.is_holding(
+                tab,
+                t_pre,
+                cfg.hold_ms,
+                true,
+                &[tab],
+                |k| k == tab,
+                |k| cfg.lookup(&foot_chain, k),
+            ),
+            "elapsed < hold_ms (hold_ms - 1) 时 is_holding 必须为 false"
+        );
+        let _ = th.step(
+            t_pre,
+            cfg.hold_ms,
+            cfg.tap_ms,
+            true,
+            &[tab],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+        );
+
+        // elapsed == hold_ms: 调用 step 之前零帧延迟返回 true
+        let t_at = t0 + cfg.hold_ms;
+        assert!(
+            th.is_holding(
+                tab,
+                t_at,
+                cfg.hold_ms,
+                true,
+                &[tab],
+                |k| k == tab,
+                |k| cfg.lookup(&foot_chain, k),
+            ),
+            "elapsed == hold_ms 的同一帧在 step 之前查询 is_holding 必须立即返回 true"
+        );
+
+        // 即使已满 hold_ms，若 focused == false 或 !held.contains(&code) 亦必须返回 false
+        assert!(!th.is_holding(
+            tab,
+            t_at,
+            cfg.hold_ms,
+            false,
+            &[tab],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+        ));
+        assert!(!th.is_holding(
+            tab,
+            t_at,
+            cfg.hold_ms,
+            true,
+            &[],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+        ));
+
+        // 即使已被跟踪且满 hold_ms，若 lookup(code) 切换为非 uses_short_or_hold（如进入 vehicle 链），必须返回 false
+        assert!(
+            !th.is_holding(
+                tab,
+                t_at,
+                cfg.hold_ms,
+                true,
+                &[tab],
+                |k| k == tab,
+                |k| cfg.lookup(&vehicle_chain, k),
+            ),
+            "lookup(code) 切换为非 uses_short_or_hold 时 is_holding 必须返回 false"
+        );
+
+        // 执行当帧 step（模拟进入 entered_hold）
+        let s_at = th.step(
+            t_at,
+            cfg.hold_ms,
+            cfg.tap_ms,
+            true,
+            &[tab],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+        );
+        assert!(s_at.fired.is_empty());
+
+        // elapsed > hold_ms (hold_ms + 5000ms) -> 持续返回 true
+        let t_after = t0 + cfg.hold_ms + 5_000;
+        assert!(
+            th.is_holding(
+                tab,
+                t_after,
+                cfg.hold_ms,
+                true,
+                &[tab],
+                |k| k == tab,
+                |k| cfg.lookup(&foot_chain, k),
+            ),
+            "elapsed > hold_ms 按住期间 is_holding 必须持续返回 true"
+        );
+        // entered_hold 之后若 lookup 切换为非 uses_short_or_hold，同样必须返回 false
+        assert!(!th.is_holding(
+            tab,
+            t_after,
+            cfg.hold_ms,
+            true,
+            &[tab],
+            |k| k == tab,
+            |k| cfg.lookup(&vehicle_chain, k),
+        ));
+
+        let _ = th.step(
+            t_after,
+            cfg.hold_ms,
+            cfg.tap_ms,
+            true,
+            &[tab],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+        );
+
+        // 松开当帧 -> is_holding 为 false 且不触发 short:
+        let t_rel = t_after + 16;
+        assert!(!th.is_holding(
+            tab,
+            t_rel,
+            cfg.hold_ms,
+            true,
+            &[],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+        ));
+        let s_rel = th.step(
+            t_rel,
+            cfg.hold_ms,
+            cfg.tap_ms,
+            true,
+            &[],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+        );
+        assert!(s_rel.fired.is_empty());
+    }
+
+    // ---- 2. hold_ms == 0 且尚未被跟踪时的 !was_down vs was_down 边界 ----
+    {
+        let th = TapHold::default();
+        // 新按下 (!was_down(tab)) + hold_ms == 0 + uses_short_or_hold -> true
+        assert!(
+            th.is_holding(tab, 2_000, 0, true, &[tab], |_| false, |k| {
+                cfg.lookup(&foot_chain, k)
+            }),
+            "hold_ms == 0 且 !was_down(code) 新按下当帧 is_holding 必须返回 true"
+        );
+
+        // 尚未被 TapHold 跟踪但 was_down(tab) == true（例如跨状态带入的旧按键）-> false
+        assert!(
+            !th.is_holding(tab, 2_000, 0, true, &[tab], |k| k == tab, |k| {
+                cfg.lookup(&foot_chain, k)
+            }),
+            "尚未被跟踪且 was_down(code) == true 时，即使 hold_ms == 0 也必须返回 false"
+        );
+
+        // hold_ms == 0 + !was_down，但 lookup 为非 uses_short_or_hold -> false
+        assert!(!th.is_holding(
+            tab,
+            2_000,
+            0,
+            true,
+            &[tab],
+            |_| false,
+            |k| cfg.lookup(&vehicle_chain, k),
+        ));
+
+        // hold_ms == 0 + !was_down，但 focused == false -> false
+        assert!(!th.is_holding(
+            tab,
+            2_000,
+            0,
+            false,
+            &[tab],
+            |_| false,
+            |k| cfg.lookup(&foot_chain, k),
+        ));
+    }
+}
+
+/// PKP-01: pickup_hint_token 明文/包裹/后缀/逗号分段/大小写 JOAAT 哈希解析，
+/// 以及 filter_short_pickup_holster 在有无捡枪提示与不同 fired 组合下的互斥过滤契约。
+#[test]
+fn test_pkp_01_pickup_hint_token_and_filter_short_pickup_holster() {
+    // ---- 1. pickup_hint_token 正向与反向用例 ----
+    for positive in [
+        "INPUT_PICKUP",
+        "~INPUT_PICKUP~",
+        "INPUT_PICKUP|0",
+        "~INPUT_PICKUP|0~",
+        "INPUT_CONTEXT_Y,INPUT_PICKUP",
+        "INPUT_PICKUP,INPUT_RELOAD",
+        "~INPUT_CONTEXT_Y~,~INPUT_PICKUP|0~",
+        "INPUTHC_0xe6360a8e",
+        "~INPUTHC_0xE6360A8E~",
+        "INPUT_CONTEXT_Y,INPUTHC_0xE6360a8E",
+    ] {
+        assert!(
+            pickup_hint_token(positive),
+            "pickup_hint_token 必须将 `{positive}` 识别为 true"
+        );
+    }
+
+    for negative in [
+        "",
+        "   ",
+        ",",
+        "INPUT_RELOAD",
+        "~INPUT_TOGGLE_HOLSTER~",
+        "INPUT_PICKUP_CARRIABLE",
+        "INPUT_MINIGAME_ARCADE_SURVIVOR_PICKUP",
+        "INPUTHC_0x00000000",
+        "~INPUTHC_0xb238fe0b~", // INPUT_TOGGLE_HOLSTER 哈希
+        "INPUT_RELOAD,INPUT_TOGGLE_HOLSTER",
+    ] {
+        assert!(
+            !pickup_hint_token(negative),
+            "pickup_hint_token 必须将无关 token `{negative}` 识别为 false"
+        );
+    }
+
+    // ---- 2. filter_short_pickup_holster 过滤与保留契约 ----
+    let cfg = parse_clean(&zero_latency_wheel_ini(220));
+    let f21 = vk("F21"); // PICKUP
+    let f24 = vk("F24"); // TOGGLE_HOLSTER
+    let f13 = vk("F13"); // 无关虚拟键
+
+    let mk_key_target = |code: u16, window: (u32, u32)| -> Target {
+        Target {
+            what: What::Key(code),
+            tap: false,
+            short: true,
+            hold: false,
+            toggle: false,
+            window,
+        }
+    };
+    let mk_action_target = |name: &str| -> Target {
+        Target {
+            what: What::Action(name.to_string(), None, 1.0),
+            tap: false,
+            short: true,
+            hold: false,
+            toggle: false,
+            window: (0, 0),
+        }
+    };
+
+    // 2a) pickup_prompt_active == true 且同时包含 F21 (PICKUP)、F24 (TOGGLE_HOLSTER) 及其他无关项 -> 仅移除所有 F24
+    {
+        let mut fired = vec![
+            (mk_key_target(f21, (0, 60)), 1_000, 1_060),
+            (mk_key_target(f24, (80, 160)), 1_080, 1_160),
+            (mk_key_target(f13, (0, 120)), 1_000, 1_120),
+            (mk_action_target("JUMP"), 1_000, 1_120),
+            (mk_key_target(f24, (200, 260)), 1_200, 1_260),
+        ];
+        filter_short_pickup_holster(&cfg, &mut fired, true);
+
+        assert_eq!(
+            fired.len(),
+            3,
+            "pickup_prompt_active == true 时必须移除全部 F24 (TOGGLE_HOLSTER) 条目并保留其余 3 项"
+        );
+        assert!(matches!(fired[0].0.what, What::Key(c) if c == f21));
+        assert!(matches!(fired[1].0.what, What::Key(c) if c == f13));
+        assert!(matches!(fired[2].0.what, What::Action(ref a, _, _) if a == "JUMP"));
+        assert!(!fired
+            .iter()
+            .any(|(t, _, _)| matches!(t.what, What::Key(c) if c == f24)));
+    }
+
+    // 2b) pickup_prompt_active == false -> 原样保留 F21 与 F24
+    {
+        let mut fired = vec![
+            (mk_key_target(f21, (0, 60)), 1_000, 1_060),
+            (mk_key_target(f24, (80, 160)), 1_080, 1_160),
+        ];
+        filter_short_pickup_holster(&cfg, &mut fired, false);
+        assert_eq!(
+            fired.len(),
+            2,
+            "pickup_prompt_active == false 时必须原样保留 F21 与 F24"
+        );
+        assert!(matches!(fired[0].0.what, What::Key(c) if c == f21));
+        assert!(matches!(fired[1].0.what, What::Key(c) if c == f24));
+    }
+
+    // 2c) pickup_prompt_active == true 但 fired 仅含 F24（不含 F21）-> 原样保留不误删
+    {
+        let mut fired = vec![
+            (mk_key_target(f24, (80, 160)), 1_080, 1_160),
+            (mk_key_target(f13, (0, 120)), 1_000, 1_120),
+        ];
+        filter_short_pickup_holster(&cfg, &mut fired, true);
+        assert_eq!(
+            fired.len(),
+            2,
+            "fired 不含 PICKUP 虚拟键时绝不得误删 TOGGLE_HOLSTER"
+        );
+        assert!(matches!(fired[0].0.what, What::Key(c) if c == f24));
+    }
+
+    // 2d) pk == hk（PICKUP 与 TOGGLE_HOLSTER 绑定在同一虚拟键上）-> 原样保留不误删
+    {
+        let same_key_cfg = parse_clean(
+            r#"
+[native]
+F21 = PICKUP TOGGLE_HOLSTER
+"#,
+        );
+        let mut fired = vec![(mk_key_target(f21, (0, 60)), 1_000, 1_060)];
+        filter_short_pickup_holster(&same_key_cfg, &mut fired, true);
+        assert_eq!(
+            fired.len(),
+            1,
+            "当 PICKUP 与 TOGGLE_HOLSTER 绑定在同一虚拟键 (pk == hk) 时必须原样保留"
+        );
+    }
+}
+
+/// INI-04: 原生零延迟轮盘 + 短按 Tab 捡枪/掏收枪配置端到端一致性契约：
+/// 1) Config::parse 零告警；
+/// 2) grate::pick_source 返回 Some(0x13)；
+/// 3) 短按 (< hold_ms) 时 is_holding 全程为 false，松开产生 F21 [0..60] 与 F24 [80..160]，经 filter_short_pickup_holster 按提示分流；
+/// 4) 长按 (>= hold_ms) 时 elapsed == hold_ms 同帧 is_holding 为 true，释放时 step.fired 为空。
+#[test]
+fn test_ini_04_native_zero_latency_wheel_and_short_tab_pickup_holster_contract() {
+    // 1) 零告警解析与 [native] 关键绑定校验
+    let (cfg, notes) = Config::parse(&zero_latency_wheel_ini(220));
+    assert!(
+        notes.is_empty(),
+        "INI-04 配置必须零告警解析，实际告警: {notes:?}"
+    );
+
+    let tab = vk("Tab");
+    let f21 = vk("F21");
+    let f24 = vk("F24");
+    let f13 = vk("F13");
+
+    assert!(cfg
+        .keybind
+        .iter()
+        .any(|(act, k)| act == "OPEN_WHEEL_MENU" && *k == tab));
+    assert!(cfg
+        .keybind
+        .iter()
+        .any(|(act, k)| act == "ID_34B" && *k == tab));
+    assert!(cfg
+        .keybind
+        .iter()
+        .any(|(act, k)| act == "HUD_QUICK_SELECT_AUDIO_VOLUME_DECREASE" && *k == tab));
+    assert!(cfg
+        .keybind
+        .iter()
+        .any(|(act, k)| act == "PICKUP" && *k == f21));
+    assert!(cfg
+        .keybind
+        .iter()
+        .any(|(act, k)| act == "TOGGLE_HOLSTER" && *k == f24));
+    assert!(cfg
+        .keybind
+        .iter()
+        .any(|(act, k)| act == "FRONTEND_LB" && *k == f13));
+    assert!(cfg
+        .keybind
+        .iter()
+        .any(|(act, k)| act == "GAME_MENU_TAB_LEFT" && *k == f13));
+
+    // 2) F24 被 TOGGLE_HOLSTER 占用后，第 5 章格栅切割自动回退至 Pause (0x13)
+    let keys = cfg.keys();
+    assert_eq!(
+        grate::pick_source(&cfg, &keys),
+        Some(0x13),
+        "INI-04 下 F24 被占用时 grate::pick_source 必须返回 Some(0x13)"
+    );
+    assert!(grate::available(&cfg, &keys));
+
+    let foot_chain = cfg.chain("foot", false);
+
+    // 3) 短按 Tab (< hold_ms 松开)：is_holding 全程 false，产生 F21 [0..60] 与 F24 [80..160] 两个脉冲并按提示分流
+    {
+        let mut th = TapHold::default();
+        let t0 = 1_000_u64;
+
+        assert!(!th.is_holding(
+            tab,
+            t0,
+            cfg.hold_ms,
+            true,
+            &[tab],
+            |_| false,
+            |k| cfg.lookup(&foot_chain, k),
+        ));
+        let s0 = th.step(t0, cfg.hold_ms, cfg.tap_ms, true, &[tab], |_| false, |k| {
+            cfg.lookup(&foot_chain, k)
+        });
+        assert!(s0.fired.is_empty());
+
+        let t_rel = t0 + 100; // 100ms < 220ms
+        assert!(!th.is_holding(
+            tab,
+            t_rel,
+            cfg.hold_ms,
+            true,
+            &[],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+        ));
+        let s_rel = th.step(
+            t_rel,
+            cfg.hold_ms,
+            cfg.tap_ms,
+            true,
+            &[],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+        );
+        assert_eq!(
+            s_rel.fired.len(),
+            2,
+            "短按松开必须产生 F21 [0..60] 与 F24 [80..160] 两个短按脉冲"
+        );
+
+        let f21_pulse = s_rel
+            .fired
+            .iter()
+            .find(|(t, _, _)| matches!(t.what, What::Key(c) if c == f21))
+            .expect("应包含 F21 短按脉冲");
+        assert_eq!((f21_pulse.1, f21_pulse.2), (t_rel, t_rel + 60));
+
+        let f24_pulse = s_rel
+            .fired
+            .iter()
+            .find(|(t, _, _)| matches!(t.what, What::Key(c) if c == f24))
+            .expect("应包含 F24 短按脉冲");
+        assert_eq!((f24_pulse.1, f24_pulse.2), (t_rel + 80, t_rel + 160));
+
+        // 有捡枪提示时：仅保留 F21（只捡枪不收枪）
+        let mut fired_with_pickup = s_rel.fired.clone();
+        filter_short_pickup_holster(&cfg, &mut fired_with_pickup, true);
+        assert_eq!(fired_with_pickup.len(), 1);
+        assert!(matches!(fired_with_pickup[0].0.what, What::Key(c) if c == f21));
+
+        // 无捡枪提示时：保留 F24（正常掏/收枪）
+        let mut fired_without_pickup = s_rel.fired;
+        filter_short_pickup_holster(&cfg, &mut fired_without_pickup, false);
+        assert!(fired_without_pickup
+            .iter()
+            .any(|(t, _, _)| matches!(t.what, What::Key(c) if c == f24)));
+    }
+
+    // 4) 长按 Tab (>= hold_ms)：在 elapsed == hold_ms 同帧 is_holding 变为 true，释放时 step.fired 为空
+    {
+        let mut th = TapHold::default();
+        let t0 = 5_000_u64;
+
+        let _ = th.step(t0, cfg.hold_ms, cfg.tap_ms, true, &[tab], |_| false, |k| {
+            cfg.lookup(&foot_chain, k)
+        });
+
+        let t_pre = t0 + cfg.hold_ms - 1;
+        assert!(!th.is_holding(
+            tab,
+            t_pre,
+            cfg.hold_ms,
+            true,
+            &[tab],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+        ));
+        let _ = th.step(
+            t_pre,
+            cfg.hold_ms,
+            cfg.tap_ms,
+            true,
+            &[tab],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+        );
+
+        let t_at = t0 + cfg.hold_ms;
+        assert!(
+            th.is_holding(
+                tab,
+                t_at,
+                cfg.hold_ms,
+                true,
+                &[tab],
+                |k| k == tab,
+                |k| cfg.lookup(&foot_chain, k),
+            ),
+            "INI-04 下长按满 hold_ms 同帧 TapHold::is_holding 必须立即变为 true"
+        );
+
+        let wheel_chain = cfg.with_wheel(cfg.chain("foot", false));
+        let s_at = th.step(
+            t_at,
+            cfg.hold_ms,
+            cfg.tap_ms,
+            true,
+            &[tab],
+            |k| k == tab,
+            |k| cfg.lookup(&wheel_chain, k),
+        );
+        assert!(s_at.fired.is_empty());
+
+        let t_rel = t_at + 400;
+        let s_rel = th.step(
+            t_rel,
+            cfg.hold_ms,
+            cfg.tap_ms,
+            true,
+            &[],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+        );
+        assert!(
+            s_rel.fired.is_empty(),
+            "INI-04 下长按释放时 step.fired 必须为空（绝不触发 F21 捡枪或 F24 收枪）"
+        );
     }
 }
