@@ -1,0 +1,1294 @@
+//! `specs/controls_custom.md` 黑盒契约测试套件。
+//!
+//! 覆盖规则编号：
+//! - `RLD-01` .. `RLD-04`：持枪按 R 全程抑制附加近战打车
+//! - `WHL-01` .. `WHL-03`：Tab 点按捡枪与长按开启武器轮盘
+//! - `GRT-01`：F24 占用时第 5 章格栅切割备用键自动回退
+//! - `INI-01` .. `INI-03`：用户预设配置一致性契约
+
+use crate::config::{key_code, Config, Pad, Target, What};
+use crate::grate;
+use crate::interaction::{Hints, Presses};
+use crate::tap_hold::{uses_short_or_hold, TapHold};
+
+const ACTIONS_TSV: &str = include_str!("../../../data/actions.tsv");
+
+fn action_hashes() -> Vec<u32> {
+    ACTIONS_TSV
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let mut cols = trimmed.split('\t');
+            let _idx = cols.next()?;
+            let hex = cols.next()?.trim();
+            let raw = hex
+                .strip_prefix("0x")
+                .or_else(|| hex.strip_prefix("0X"))
+                .unwrap_or(hex);
+            u32::from_str_radix(raw, 16).ok()
+        })
+        .collect()
+}
+
+fn parse_clean(ini: &str) -> Config {
+    let (cfg, notes) = Config::parse(ini);
+    assert!(
+        notes.is_empty(),
+        "预期 INI 配置零告警解析，实际告警: {notes:?}"
+    );
+    cfg
+}
+
+fn vk(name: &str) -> u16 {
+    key_code(name).unwrap_or_else(|| panic!("未知按键名称: {name}"))
+}
+
+fn standard_rld_ini(hold_ms: u64) -> String {
+    format!(
+        r#"
+[options]
+tap_ms = 120
+hold_ms = {hold_ms}
+
+[native]
+R = RELOAD MELEE_FIRE MELEE_FIRE_HOLD_ON MELEE_GRAPPLE MELEE_GRAPPLE_HOLD_ON MELEE_GRAPPLE_AUTO_GRAB CONTEXT_X ID_2AB
+F23 = MELEE_ATTACK MELEE_ATTACK_HOLD_ON MELEE_ATTACK_LIGHT MELEE_ATTACK_HEAVY MELEE_ATTACK_COMBO MELEE_GRAPPLE_ATTACK MELEE_GRAPPLE_ATTACK_HOLD_ON MELEE_GRAPPLE_ATTACK_LIGHT MELEE_GRAPPLE_ATTACK_HEAVY
+
+[foot]
+R = key:F23
+
+[aim : -]
+V = key:F19
+"#
+    )
+}
+
+fn user_preset_ini(hold_ms: u64) -> String {
+    format!(
+        r#"
+[options]
+aim_key = Mouse2
+tap_ms = 120
+hold_ms = {hold_ms}
+
+[native]
+R = RELOAD MELEE_FIRE MELEE_FIRE_HOLD_ON MELEE_GRAPPLE MELEE_GRAPPLE_HOLD_ON MELEE_GRAPPLE_AUTO_GRAB CONTEXT_X ID_2AB
+F23 = MELEE_ATTACK MELEE_ATTACK_HOLD_ON MELEE_ATTACK_LIGHT MELEE_ATTACK_HEAVY MELEE_ATTACK_COMBO MELEE_GRAPPLE_ATTACK MELEE_GRAPPLE_ATTACK_HOLD_ON MELEE_GRAPPLE_ATTACK_LIGHT MELEE_GRAPPLE_ATTACK_HEAVY
+F24 = OPEN_WHEEL_MENU ID_34B
+F24 = HUD_QUICK_SELECT_AUDIO_VOLUME_DECREASE
+F21 = PICKUP
+F22 = CONTEXT CONTEXT_Y LOOT TALK INTERACT_LOCKON_Y DYNAMIC_SCENARIO
+F13 = FRONTEND_LB GAME_MENU_TAB_LEFT
+F13 = GAME_MENU_TAB_LEFT_ALT
+X = TOGGLE_HOLSTER
+X = VEH_DUCK
+Tab = PREV_CAMERA OPEN_VEHICLE_TRUNK_MENU EMOTE_GROUP_LINK PARACHUTE_TOGGLE_HOLSTER QUICK_EQUIP_ITEM SCRIPT_LB DANCE_MOVE_D
+Tab = MINIGAME_PUZZLE_LB MINIGAME_ARCADE_BEAT_EM_UP_PICKUP MINIGAME_ARCADE_BEAT_EM_UP_DROP MINIGAME_ARCADE_HUNTER_WEAPON_PREV MINIGAME_ARCADE_TWINSHOOTER_WEAPON_NEXT INTERACT_LOCKON_STUDY_BINOCULARS_ALT POI_CYCLE_PREV
+Tab = VEH_TOGGLE_HOLSTER
+
+[common]
+E = key:F22
+
+[foot]
+E = key:F22
+R = key:F23
+Tab = short:key:F21 hold:key:F24 hold:key:F13
+
+[wheel : -]
+Q = tap:HUD_QUICK_SELECT_PREV_ITEM
+E = tap:HUD_QUICK_SELECT_NEXT_ITEM
+"#
+    )
+}
+
+// ============================================================================
+// 2.1 RLD-01 .. RLD-04: 持枪按 R 全程抑制附加近战打车
+// ============================================================================
+
+/// RLD-01: 持枪换弹在物理按住的整个生命周期（0ms、hold_ms-1、hold_ms、hold_ms+5000ms）
+/// 全程抑制附加近战别名 F23，松开绝不补发近战 tap，松开后恢复原始目标切片。
+#[test]
+fn test_rld_01_armed_reload_suppresses_melee_alias_across_entire_hold_lifecycle() {
+    let cfg = parse_clean(&standard_rld_ini(220));
+    let mut hints = Hints::new();
+    hints.configure(&cfg, &action_hashes());
+    let mut presses = Presses::default();
+
+    let r = vk("R");
+    let f23 = vk("F23");
+    let chain = cfg.chain("foot", false);
+
+    // 初始未按下时，Presses::lookup 返回原始目标 [What::Key(F23)]
+    let orig = presses
+        .lookup(&cfg, &chain, r)
+        .expect("foot 层 R 应存在绑定");
+    assert_eq!(orig.len(), 1);
+    assert!(matches!(orig[0].what, What::Key(code) if code == f23));
+
+    let t0 = 1_000;
+    assert!(
+        presses.armed_reload(&cfg, &chain, r, t0),
+        "满足独占 RELOAD + 纯近战别名时 armed_reload 必须返回 true"
+    );
+
+    // 覆盖所有关键时间阈值边界，并在每个时间点多次调用 update_reloads（含 active=true/false 组合）
+    for &dt in &[0_u64, 1, cfg.hold_ms - 1, cfg.hold_ms, cfg.hold_ms + 1, cfg.hold_ms + 5_000] {
+        let t = t0 + dt;
+        assert_eq!(
+            presses.lookup(&cfg, &chain, r).map(|s| s.len()),
+            Some(0),
+            "按下后经过 {dt}ms 时 Presses::lookup 必须返回 Some(&[])"
+        );
+
+        presses.update_reloads(true, &hints, t);
+        assert_eq!(
+            presses.lookup(&cfg, &chain, r).map(|s| s.len()),
+            Some(0),
+            "经过 {dt}ms 调用 update_reloads(true) 后仍必须保持抑制 Some(&[])"
+        );
+
+        presses.update_reloads(false, &hints, t);
+        assert_eq!(
+            presses.lookup(&cfg, &chain, r).map(|s| s.len()),
+            Some(0),
+            "经过 {dt}ms 调用 update_reloads(false) 后仍必须保持抑制 Some(&[])"
+        );
+
+        // 按住期间帧结算不得提前释放或补发 tap
+        assert_eq!(
+            presses.finish_frame(&cfg, Some(&chain), &hints, &[r], t),
+            None,
+            "按住 R 期间 finish_frame 必须返回 None"
+        );
+    }
+
+    // 超过 hold_ms + 5000ms 松开按键：绝不补发 F23 tap，且松开后恢复原始目标切片
+    let release_t = t0 + cfg.hold_ms + 5_050;
+    assert_eq!(
+        presses.finish_frame(&cfg, Some(&chain), &hints, &[], release_t),
+        None,
+        "松开持枪换弹键 R 时 finish_frame 必须返回 None（绝不补发近战 tap）"
+    );
+
+    let restored = presses
+        .lookup(&cfg, &chain, r)
+        .expect("松开 R 后 Presses::lookup 必须恢复原始目标切片");
+    assert_eq!(restored.len(), 1);
+    assert!(matches!(restored[0].what, What::Key(code) if code == f23));
+}
+
+/// RLD-01: 短按 (< hold_ms) 松开同样不补发近战 tap，且在 hold_ms == 0 边界下亦必须生效并返回 true。
+#[test]
+fn test_rld_01_armed_reload_short_release_and_zero_hold_ms_boundary() {
+    // 1) 常规 hold_ms = 220 下，< hold_ms 短按松开不补发 tap
+    {
+        let cfg = parse_clean(&standard_rld_ini(220));
+        let mut hints = Hints::new();
+        hints.configure(&cfg, &action_hashes());
+        let mut presses = Presses::default();
+        let r = vk("R");
+        let chain = cfg.chain("foot", false);
+
+        assert!(presses.armed_reload(&cfg, &chain, r, 500));
+        assert_eq!(presses.lookup(&cfg, &chain, r).map(|s| s.len()), Some(0));
+        assert_eq!(
+            presses.finish_frame(&cfg, Some(&chain), &hints, &[r], 500 + cfg.hold_ms - 1),
+            None
+        );
+        // 在 < hold_ms 内松开
+        assert_eq!(
+            presses.finish_frame(&cfg, Some(&chain), &hints, &[], 500 + 50),
+            None,
+            "持枪换弹短按 (< hold_ms) 松开时 finish_frame 必须返回 None"
+        );
+        assert_eq!(presses.lookup(&cfg, &chain, r).map(|s| s.len()), Some(1));
+    }
+
+    // 2) hold_ms == 0 边界：armed_reload 仍必须返回 true 并全程抑制近战别名
+    {
+        let cfg = parse_clean(&standard_rld_ini(0));
+        assert_eq!(cfg.hold_ms, 0);
+        let mut hints = Hints::new();
+        hints.configure(&cfg, &action_hashes());
+        let mut presses = Presses::default();
+        let r = vk("R");
+        let f23 = vk("F23");
+        let chain = cfg.chain("foot", false);
+
+        assert!(
+            presses.armed_reload(&cfg, &chain, r, 2_000),
+            "即使 cfg.hold_ms == 0，armed_reload 也必须生效并返回 true"
+        );
+        for &dt in &[0_u64, 1, 220, 5_000] {
+            presses.update_reloads(true, &hints, 2_000 + dt);
+            presses.update_reloads(false, &hints, 2_000 + dt);
+            assert_eq!(
+                presses.lookup(&cfg, &chain, r).map(|s| s.len()),
+                Some(0),
+                "hold_ms == 0 下经过 {dt}ms 仍必须抑制近战别名"
+            );
+            assert_eq!(
+                presses.finish_frame(&cfg, Some(&chain), &hints, &[r], 2_000 + dt),
+                None
+            );
+        }
+        assert_eq!(
+            presses.finish_frame(&cfg, Some(&chain), &hints, &[], 7_100),
+            None
+        );
+        let restored = presses.lookup(&cfg, &chain, r).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert!(matches!(restored[0].what, What::Key(code) if code == f23));
+    }
+}
+
+/// RLD-02: 跨状态携键返回步行态 carry_reload 全程抑制近战别名，松开后再次按下 armed_reload 继续全程抑制。
+#[test]
+fn test_rld_02_carry_reload_across_state_return_and_subsequent_repress() {
+    let cfg = parse_clean(&standard_rld_ini(220));
+    let mut hints = Hints::new();
+    hints.configure(&cfg, &action_hashes());
+    let mut presses = Presses::default();
+
+    let r = vk("R");
+    let f23 = vk("F23");
+    let chain = cfg.chain("foot", false);
+
+    // 跨状态（如从瞄准/载具返回 foot）携键进入步行态
+    presses.carry_reload(&cfg, &chain, r);
+
+    let t0 = 3_000;
+    for &dt in &[0_u64, cfg.hold_ms - 1, cfg.hold_ms, cfg.hold_ms + 5_000] {
+        let t = t0 + dt;
+        presses.update_reloads(true, &hints, t);
+        presses.update_reloads(false, &hints, t);
+        assert_eq!(
+            presses.lookup(&cfg, &chain, r).map(|s| s.len()),
+            Some(0),
+            "carry_reload 按住期间经过 {dt}ms 必须始终返回 Some(&[])"
+        );
+        assert_eq!(
+            presses.finish_frame(&cfg, Some(&chain), &hints, &[r], t),
+            None,
+            "carry_reload 按住期间 finish_frame 必须返回 None"
+        );
+    }
+
+    // 松开携入的 R 键
+    let t_release = t0 + cfg.hold_ms + 5_100;
+    assert_eq!(
+        presses.finish_frame(&cfg, Some(&chain), &hints, &[], t_release),
+        None,
+        "carry_reload 松开当帧 finish_frame 必须返回 None"
+    );
+    let restored = presses.lookup(&cfg, &chain, r).unwrap();
+    assert_eq!(restored.len(), 1);
+    assert!(matches!(restored[0].what, What::Key(code) if code == f23));
+
+    // 松开后再次按下并调用 armed_reload，按 RLD-01 继续全程抑制 F23
+    let t_repress = t_release + 100;
+    assert!(presses.armed_reload(&cfg, &chain, r, t_repress));
+    for &dt in &[0_u64, cfg.hold_ms - 1, cfg.hold_ms, cfg.hold_ms + 5_000] {
+        let t = t_repress + dt;
+        presses.update_reloads(false, &hints, t);
+        assert_eq!(presses.lookup(&cfg, &chain, r).map(|s| s.len()), Some(0));
+        assert_eq!(
+            presses.finish_frame(&cfg, Some(&chain), &hints, &[r], t),
+            None
+        );
+    }
+    assert_eq!(
+        presses.finish_frame(
+            &cfg,
+            Some(&chain),
+            &hints,
+            &[],
+            t_repress + cfg.hold_ms + 5_100
+        ),
+        None
+    );
+}
+
+/// RLD-03: 面对新鲜长按型 HUD 提示（ID_2AB 与带 hold ring 的 INPUT_CONTEXT_X）时：
+/// - armed_firearm == false（及等价的 press_with_swing）：短按 (< hold_ms) 松开补发 Some(F23)，长按 (>= hold_ms) 松开返回 None；
+/// - armed_firearm == true：awaiting_release_for(R) 为 false，无论短按 (< hold_ms) 还是长按 (>= hold_ms) 松开，finish_frame 均返回 None。
+#[test]
+fn test_rld_03_press_with_swing_armed_vs_unarmed_on_hold_hud_prompts() {
+    let cfg = parse_clean(&standard_rld_ini(220));
+    let hashes = action_hashes();
+    let r = vk("R");
+    let f23 = vk("F23");
+    let chain = cfg.chain("foot", false);
+
+    // 分别覆盖两种长按 HUD 提示来源：1) observe_icons("INPUT_CONTEXT_X", ..., true)  2) observe("~INPUTHC_0xa9f2f468~", ...) (ID_2AB)
+    for use_id_2ab in [false, true] {
+        let observe_hold_prompt = |hints: &mut Hints, at: u64| {
+            if use_id_2ab {
+                hints.observe("~INPUTHC_0xa9f2f468~", at);
+            } else {
+                hints.observe_icons("INPUT_CONTEXT_X", at, true);
+            }
+        };
+
+        // 1a) 徒手 (armed_firearm == false) 短按 (< hold_ms) 松开 -> 补发 Some(F23)
+        {
+            let mut hints = Hints::new();
+            hints.configure(&cfg, &hashes);
+            observe_hold_prompt(&mut hints, 990);
+            let mut presses = Presses::default();
+
+            let label = presses.press_with_swing_armed(&cfg, &chain, &hints, r, 1_000, None, false);
+            assert!(label.is_some(), "存在长按提示时按下应返回 Some(label)");
+            assert!(
+                presses.awaiting_release_for(r),
+                "徒手按下长按提示键时 awaiting_release_for(R) 应为 true"
+            );
+            assert_eq!(
+                presses.lookup(&cfg, &chain, r).map(|s| s.len()),
+                Some(0),
+                "徒手按住长按提示期间应抑制近战别名"
+            );
+            assert_eq!(
+                presses.finish_frame(&cfg, Some(&chain), &hints, &[r], 1_000 + cfg.hold_ms - 1),
+                None
+            );
+            assert_eq!(
+                presses.finish_frame(&cfg, Some(&chain), &hints, &[], 1_000 + cfg.hold_ms - 1),
+                Some(f23),
+                "徒手在 < hold_ms 松开时必须补发一次近战短击 Some(F23)"
+            );
+        }
+
+        // 1b) 既有 press_with_swing 等价于 armed_firearm = false：短按补发 Some(F23)，>= hold_ms 松开返回 None
+        {
+            let mut hints = Hints::new();
+            hints.configure(&cfg, &hashes);
+            observe_hold_prompt(&mut hints, 1_990);
+            let mut presses = Presses::default();
+
+            let label = presses.press_with_swing(&cfg, &chain, &hints, r, 2_000, None);
+            assert!(label.is_some());
+            assert_eq!(
+                presses.finish_frame(&cfg, Some(&chain), &hints, &[], 2_000 + 80),
+                Some(f23),
+                "press_with_swing 短按松开应等价于 armed_firearm = false 补发 Some(F23)"
+            );
+
+            // 长按 >= hold_ms 松开返回 None
+            observe_hold_prompt(&mut hints, 2_990);
+            let label_long =
+                presses.press_with_swing_armed(&cfg, &chain, &hints, r, 3_000, None, false);
+            assert!(label_long.is_some());
+            assert_eq!(
+                presses.finish_frame(&cfg, Some(&chain), &hints, &[r], 3_000 + cfg.hold_ms),
+                None
+            );
+            assert_eq!(
+                presses.finish_frame(&cfg, Some(&chain), &hints, &[], 3_000 + cfg.hold_ms),
+                None,
+                "徒手 >= hold_ms 松开时 finish_frame 必须返回 None"
+            );
+        }
+
+        // 2a) 持枪械 (armed_firearm == true) 短按 (0ms 与 hold_ms - 1) 松开 -> 绝不补发 F23 踹车
+        for &short_dt in &[0_u64, 50, cfg.hold_ms - 1] {
+            let mut hints = Hints::new();
+            hints.configure(&cfg, &hashes);
+            observe_hold_prompt(&mut hints, 4_990);
+            let mut presses = Presses::default();
+
+            let label =
+                presses.press_with_swing_armed(&cfg, &chain, &hints, r, 5_000, None, true);
+            assert!(
+                label.is_some(),
+                "持枪面对长按提示按下同样必须返回 Some(label)"
+            );
+            assert!(
+                !presses.awaiting_release_for(r),
+                "持枪面对长按提示按下时 awaiting_release_for(R) 必须为 false"
+            );
+            assert_eq!(
+                presses.lookup(&cfg, &chain, r).map(|s| s.len()),
+                Some(0),
+                "持枪按住长按提示期间必须抑制近战别名"
+            );
+            assert_eq!(
+                presses.finish_frame(&cfg, Some(&chain), &hints, &[], 5_000 + short_dt),
+                None,
+                "持枪面对长按提示在 {short_dt}ms (< hold_ms) 短按松开时 finish_frame 必须返回 None"
+            );
+            assert_eq!(
+                presses.lookup(&cfg, &chain, r).map(|s| s.len()),
+                Some(1),
+                "松开后应恢复原始目标切片"
+            );
+        }
+
+        // 2b) 持枪械 (armed_firearm == true) 长按 (hold_ms 与 hold_ms + 5000ms) 松开 -> 同样返回 None
+        for &long_dt in &[cfg.hold_ms, cfg.hold_ms + 5_000] {
+            let mut hints = Hints::new();
+            hints.configure(&cfg, &hashes);
+            observe_hold_prompt(&mut hints, 9_990);
+            let mut presses = Presses::default();
+
+            let label =
+                presses.press_with_swing_armed(&cfg, &chain, &hints, r, 10_000, None, true);
+            assert!(label.is_some());
+            assert!(!presses.awaiting_release_for(r));
+            assert_eq!(
+                presses.lookup(&cfg, &chain, r).map(|s| s.len()),
+                Some(0)
+            );
+            assert_eq!(
+                presses.finish_frame(&cfg, Some(&chain), &hints, &[r], 10_000 + long_dt),
+                None
+            );
+            assert_eq!(
+                presses.finish_frame(&cfg, Some(&chain), &hints, &[], 10_000 + long_dt),
+                None,
+                "持枪面对长按提示在 {long_dt}ms (>= hold_ms) 松开时 finish_frame 必须返回 None"
+            );
+        }
+    }
+}
+
+/// RLD-04: 自定义绑定与非独占换弹键不受干扰，armed_reload 返回 false 且 Presses::lookup 原样透传 cfg.lookup。
+#[test]
+fn test_rld_04_custom_bindings_and_non_exclusive_reload_remain_untouched() {
+    let r = vk("R");
+
+    // 情况 1..4: 含 tap: / short: / hold: / toggle: 修饰符
+    for modifier in ["tap:key:F23", "short:key:F23", "hold:key:F23", "toggle:key:F23"] {
+        let ini = format!(
+            r#"
+[native]
+R = RELOAD
+F23 = MELEE_ATTACK MELEE_GRAPPLE_ATTACK
+[foot]
+R = {modifier}
+"#
+        );
+        let cfg = parse_clean(&ini);
+        let chain = cfg.chain("foot", false);
+        let mut presses = Presses::default();
+        assert!(
+            !presses.armed_reload(&cfg, &chain, r, 1_000),
+            "带修饰符 `{modifier}` 时 armed_reload 必须返回 false"
+        );
+        assert_eq!(
+            presses.lookup(&cfg, &chain, r).map(|s| s.len()),
+            cfg.lookup(&chain, r).map(|s| s.len())
+        );
+    }
+
+    // 情况 5: 含多个目标
+    {
+        let cfg = parse_clean(
+            r#"
+[native]
+R = RELOAD
+F23 = MELEE_ATTACK
+F22 = CONTEXT
+[foot]
+R = key:F23 key:F22
+"#,
+        );
+        let chain = cfg.chain("foot", false);
+        let mut presses = Presses::default();
+        assert!(!presses.armed_reload(&cfg, &chain, r, 1_000));
+        assert_eq!(presses.lookup(&cfg, &chain, r).map(|s| s.len()), Some(2));
+    }
+
+    // 情况 6: 别名包含非近战动作（不以 MELEE_ATTACK 或 MELEE_GRAPPLE_ATTACK 开头，例如 MELEE_BLOCK 或 JUMP）
+    for bad_native in ["MELEE_ATTACK JUMP", "MELEE_BLOCK", "PICKUP"] {
+        let ini = format!(
+            r#"
+[native]
+R = RELOAD
+F23 = {bad_native}
+[foot]
+R = key:F23
+"#
+        );
+        let cfg = parse_clean(&ini);
+        let chain = cfg.chain("foot", false);
+        let mut presses = Presses::default();
+        assert!(
+            !presses.armed_reload(&cfg, &chain, r, 1_000),
+            "别名包含非近战动作 `{bad_native}` 时 armed_reload 必须返回 false"
+        );
+        assert_eq!(presses.lookup(&cfg, &chain, r).map(|s| s.len()), Some(1));
+    }
+
+    // 情况 7: 目标直接为 Action 而非 What::Key(alias)，或 alias == code 自引用
+    for target_expr in ["JUMP", "key:R"] {
+        let ini = format!(
+            r#"
+[native]
+R = RELOAD
+F23 = MELEE_ATTACK
+[foot]
+R = {target_expr}
+"#
+        );
+        let cfg = parse_clean(&ini);
+        let chain = cfg.chain("foot", false);
+        let mut presses = Presses::default();
+        assert!(
+            !presses.armed_reload(&cfg, &chain, r, 1_000),
+            "目标为 `{target_expr}` 时 armed_reload 必须返回 false"
+        );
+        assert_eq!(presses.lookup(&cfg, &chain, r).map(|s| s.len()), Some(1));
+    }
+
+    // 情况 8: 在 [aim] 等更高层被覆盖
+    {
+        let cfg = parse_clean(
+            r#"
+[native]
+R = RELOAD
+F23 = MELEE_ATTACK
+F16 = SWITCH_SHOULDER
+[foot]
+R = key:F23
+[aim : -]
+R = key:F16
+"#,
+        );
+        let aim_chain = cfg.chain("foot", true);
+        let mut presses = Presses::default();
+        assert!(
+            !presses.armed_reload(&cfg, &aim_chain, r, 1_000),
+            "在 [aim] 更高层覆盖 R 时 armed_reload 必须返回 false"
+        );
+        let targets = presses.lookup(&cfg, &aim_chain, r).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert!(matches!(targets[0].what, What::Key(code) if code == vk("F16")));
+    }
+
+    // 情况 9: RELOAD 未绑定到 code，或 RELOAD 同时绑定到了多个按键（非唯一绑定）
+    for native_section in [
+        "T = RELOAD\nF23 = MELEE_ATTACK",
+        "R = RELOAD\nT = RELOAD\nF23 = MELEE_ATTACK",
+    ] {
+        let (cfg, _notes) = Config::parse(&format!(
+            "[native]\n{native_section}\n[foot]\nR = key:F23\n"
+        ));
+        let chain = cfg.chain("foot", false);
+        let mut presses = Presses::default();
+        assert!(
+            !presses.armed_reload(&cfg, &chain, r, 1_000),
+            "RELOAD 未唯一绑定到 R (`{native_section}`) 时 armed_reload 必须返回 false"
+        );
+        assert_eq!(presses.lookup(&cfg, &chain, r).map(|s| s.len()), Some(1));
+    }
+}
+
+// ============================================================================
+// 2.2 WHL-01 .. WHL-03: Tab 点按捡枪与长按开启武器轮盘
+// ============================================================================
+
+/// WHL-01: target_opens_wheel 支持手柄 LB、正值 OPEN_WHEEL_MENU 动作与绑定了 OPEN_WHEEL_MENU 的虚拟键；
+/// holds_wheel 严格仅对无 tap/short/hold/toggle 修饰符的直通目标返回 true。
+#[test]
+fn test_whl_01_target_opens_wheel_and_holds_wheel_distinguishes_passthrough_vs_modifiers() {
+    let cfg = parse_clean(
+        r#"
+[native]
+F24 = OPEN_WHEEL_MENU ID_34B
+F21 = PICKUP
+F13 = FRONTEND_LB GAME_MENU_TAB_LEFT
+
+[foot]
+Tab = short:key:F21 hold:key:F24 hold:key:F13
+1 = key:F24
+2 = pad:LB
+3 = OPEN_WHEEL_MENU
+4 = OPEN_WHEEL_MENU*0
+5 = OPEN_WHEEL_MENU*-1
+6 = tap:key:F24
+7 = short:key:F24
+8 = hold:pad:LB
+9 = toggle:OPEN_WHEEL_MENU
+"#,
+    );
+
+    let f24 = vk("F24");
+    let f21 = vk("F21");
+
+    // 1) target_opens_wheel 三种正向条件与反向边界
+    assert!(
+        cfg.target_opens_wheel(&What::Pad(Pad::Button(0x2))),
+        "Pad::Button(0x2) (LB) 必须识别为开启轮盘目标"
+    );
+    assert!(
+        !cfg.target_opens_wheel(&What::Pad(Pad::Button(0x1))),
+        "非 LB 的手柄按键不得识别为轮盘目标"
+    );
+
+    assert!(
+        cfg.target_opens_wheel(&What::Action("OPEN_WHEEL_MENU".to_string(), None, 1.0)),
+        "OPEN_WHEEL_MENU 且 v > 0.0 必须返回 true"
+    );
+    assert!(
+        !cfg.target_opens_wheel(&What::Action("OPEN_WHEEL_MENU".to_string(), None, 0.0)),
+        "OPEN_WHEEL_MENU 且 v == 0.0 必须返回 false"
+    );
+    assert!(
+        !cfg.target_opens_wheel(&What::Action("OPEN_WHEEL_MENU".to_string(), None, -1.0)),
+        "OPEN_WHEEL_MENU 且 v < 0.0 必须返回 false"
+    );
+    assert!(
+        !cfg.target_opens_wheel(&What::Action("PICKUP".to_string(), None, 1.0)),
+        "其他 Action 必须返回 false"
+    );
+
+    assert!(
+        cfg.target_opens_wheel(&What::Key(f24)),
+        "[native] 绑定了 OPEN_WHEEL_MENU 的虚拟键 F24 必须返回 true"
+    );
+    assert!(
+        !cfg.target_opens_wheel(&What::Key(f21)),
+        "未绑定 OPEN_WHEEL_MENU 的虚拟键 F21 必须返回 false"
+    );
+
+    // 2) holds_wheel 修饰符与直通判定
+    let chain = cfg.chain("foot", false);
+
+    let tab_targets = cfg.lookup(&chain, vk("Tab")).unwrap();
+    assert!(
+        !cfg.holds_wheel(tab_targets),
+        "Tab = short:key:F21 hold:key:F24 hold:key:F13 的 holds_wheel 必须返回 false"
+    );
+
+    for passthrough_key in ["1", "2", "3"] {
+        let targets = cfg.lookup(&chain, vk(passthrough_key)).unwrap();
+        assert!(
+            cfg.holds_wheel(targets),
+            "直通轮盘绑定 `{passthrough_key}` 的 holds_wheel 必须返回 true"
+        );
+    }
+
+    for non_holding_key in ["4", "5", "6", "7", "8", "9"] {
+        let targets = cfg.lookup(&chain, vk(non_holding_key)).unwrap();
+        assert!(
+            !cfg.holds_wheel(targets),
+            "带修饰符或非正值动作 `{non_holding_key}` 的 holds_wheel 必须返回 false"
+        );
+    }
+}
+
+/// WHL-02 (1 & 2): TapHold 点按 (< hold_ms) 仅触发 F21 捡枪；
+/// 长按满 hold_ms 同帧零延迟激活 holds_matching，切入 wheel_chain 后当帧输出 F24 + F13，松开绝不触发 F21。
+#[test]
+fn test_whl_02_taphold_short_pickup_and_same_frame_hold_wheel_activation() {
+    let cfg = parse_clean(&user_preset_ini(220));
+    let tab = vk("Tab");
+    let f21 = vk("F21");
+    let f24 = vk("F24");
+    let f13 = vk("F13");
+    let foot_chain = cfg.chain("foot", false);
+
+    let tab_targets = cfg.lookup(&foot_chain, tab).unwrap();
+    assert!(uses_short_or_hold(tab_targets));
+
+    // ---- 1. 点按 < hold_ms (0ms -> 219ms 释放) ----
+    {
+        let mut th = TapHold::default();
+        let t0 = 1_000_u64;
+
+        // t = t0: 新按下 (!was_down)
+        assert!(!th.holds_matching(
+            t0,
+            cfg.hold_ms,
+            true,
+            &[tab],
+            |_| false,
+            |k| cfg.lookup(&foot_chain, k),
+            |w| cfg.target_opens_wheel(w),
+        ));
+        let s0 = th.step(t0, cfg.hold_ms, cfg.tap_ms, true, &[tab], |_| false, |k| {
+            cfg.lookup(&foot_chain, k)
+        });
+        assert!(s0.held.is_empty());
+        assert!(s0.fired.is_empty());
+
+        // t = t0 + hold_ms - 1: 仍按住 (was_down = true)
+        let t_before = t0 + cfg.hold_ms - 1;
+        assert!(!th.holds_matching(
+            t_before,
+            cfg.hold_ms,
+            true,
+            &[tab],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+            |w| cfg.target_opens_wheel(w),
+        ));
+        let s_before = th.step(
+            t_before,
+            cfg.hold_ms,
+            cfg.tap_ms,
+            true,
+            &[tab],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+        );
+        assert!(s_before.held.is_empty());
+        assert!(s_before.fired.is_empty());
+
+        // t = t0 + hold_ms - 1 (219ms < 220ms): 释放当帧
+        assert!(!th.holds_matching(
+            t_before,
+            cfg.hold_ms,
+            true,
+            &[],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+            |w| cfg.target_opens_wheel(w),
+        ));
+        let s_rel = th.step(
+            t_before,
+            cfg.hold_ms,
+            cfg.tap_ms,
+            true,
+            &[],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+        );
+        assert!(s_rel.held.is_empty());
+        assert_eq!(
+            s_rel.fired.len(),
+            1,
+            "短按释放当帧必须精确触发单个 short: 目标"
+        );
+        let (ref target, start, end) = s_rel.fired[0];
+        assert!(
+            matches!(target.what, What::Key(code) if code == f21),
+            "短按释放触发的目标必须是 What::Key(F21)，绝不输出 F24 或 F13"
+        );
+        assert_eq!(
+            end.saturating_sub(start),
+            cfg.tap_ms,
+            "short: 触发窗口持续时间必须等于 tap_ms ({})",
+            cfg.tap_ms
+        );
+    }
+
+    // ---- 2. 长按 >= hold_ms 保持与释放（含同帧零延迟切入 wheel_chain） ----
+    {
+        let mut th = TapHold::default();
+        let t0 = 5_000_u64;
+
+        // 按下当帧 (elapsed = 0 < hold_ms)
+        assert!(!th.holds_matching(
+            t0,
+            cfg.hold_ms,
+            true,
+            &[tab],
+            |_| false,
+            |k| cfg.lookup(&foot_chain, k),
+            |w| cfg.target_opens_wheel(w),
+        ));
+        let _ = th.step(t0, cfg.hold_ms, cfg.tap_ms, true, &[tab], |_| false, |k| {
+            cfg.lookup(&foot_chain, k)
+        });
+
+        // elapsed = hold_ms - 1: 尚未满阈值
+        let t_pre = t0 + cfg.hold_ms - 1;
+        assert!(!th.holds_matching(
+            t_pre,
+            cfg.hold_ms,
+            true,
+            &[tab],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+            |w| cfg.target_opens_wheel(w),
+        ));
+        let s_pre = th.step(
+            t_pre,
+            cfg.hold_ms,
+            cfg.tap_ms,
+            true,
+            &[tab],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+        );
+        assert!(s_pre.held.is_empty());
+        assert!(s_pre.fired.is_empty());
+
+        // elapsed == hold_ms: 调用 step 之前查询 holds_matching 即返回 true（零帧延迟）
+        let t_at = t0 + cfg.hold_ms;
+        assert!(
+            th.holds_matching(
+                t_at,
+                cfg.hold_ms,
+                true,
+                &[tab],
+                |k| k == tab,
+                |k| cfg.lookup(&foot_chain, k),
+                |w| cfg.target_opens_wheel(w),
+            ),
+            "elapsed == hold_ms 的同一帧在 step 之前查询 holds_matching 必须立即返回 true"
+        );
+
+        let wheel_chain = cfg.with_wheel(cfg.chain("foot", false));
+        let s_at = th.step(
+            t_at,
+            cfg.hold_ms,
+            cfg.tap_ms,
+            true,
+            &[tab],
+            |k| k == tab,
+            |k| cfg.lookup(&wheel_chain, k),
+        );
+        assert!(s_at.fired.is_empty());
+        assert!(
+            s_at.held.iter().any(|t| matches!(t.what, What::Key(c) if c == f24)),
+            "切入 wheel_chain 同帧 step.held 必须立即包含 What::Key(F24)"
+        );
+        assert!(
+            s_at.held.iter().any(|t| matches!(t.what, What::Key(c) if c == f13)),
+            "切入 wheel_chain 同帧 step.held 必须立即包含 What::Key(F13)"
+        );
+        assert!(
+            !s_at.held.iter().any(|t| matches!(t.what, What::Key(c) if c == f21)),
+            "长按期间绝不得在 held 中输出 F21"
+        );
+
+        // 后续继续按住 (elapsed = hold_ms + 5000ms)
+        let t_hold = t0 + cfg.hold_ms + 5_000;
+        assert!(th.holds_matching(
+            t_hold,
+            cfg.hold_ms,
+            true,
+            &[tab],
+            |k| k == tab,
+            |k| cfg.lookup(&wheel_chain, k),
+            |w| cfg.target_opens_wheel(w),
+        ));
+        let s_hold = th.step(
+            t_hold,
+            cfg.hold_ms,
+            cfg.tap_ms,
+            true,
+            &[tab],
+            |k| k == tab,
+            |k| cfg.lookup(&wheel_chain, k),
+        );
+        assert!(s_hold.fired.is_empty());
+        assert!(s_hold.held.iter().any(|t| matches!(t.what, What::Key(c) if c == f24)));
+        assert!(s_hold.held.iter().any(|t| matches!(t.what, What::Key(c) if c == f13)));
+
+        // 释放当帧：holds_matching == false, step.held 为空, step.fired 为空（绝不触发 F21 捡枪）
+        let t_rel = t_hold + 16;
+        assert!(!th.holds_matching(
+            t_rel,
+            cfg.hold_ms,
+            true,
+            &[],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+            |w| cfg.target_opens_wheel(w),
+        ));
+        let s_rel = th.step(
+            t_rel,
+            cfg.hold_ms,
+            cfg.tap_ms,
+            true,
+            &[],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+        );
+        assert!(s_rel.held.is_empty(), "长按释放当帧 step.held 必须为空");
+        assert!(
+            s_rel.fired.is_empty(),
+            "长按释放当帧 step.fired 必须为空（绝不触发 F21 捡枪）"
+        );
+    }
+}
+
+/// WHL-02 (3): hold_ms == 0 边界下，新按下按键 (!was_down) 满足 uses_short_or_hold 且含匹配的 hold: 目标时，
+/// 按下当帧 holds_matching 即返回 true，且释放时不触发 short:。
+#[test]
+fn test_whl_02_zero_hold_ms_activates_holds_matching_on_press_frame() {
+    let cfg = parse_clean(&user_preset_ini(0));
+    assert_eq!(cfg.hold_ms, 0);
+
+    let tab = vk("Tab");
+    let f24 = vk("F24");
+    let f13 = vk("F13");
+    let foot_chain = cfg.chain("foot", false);
+    let mut th = TapHold::default();
+
+    // 新按下 (!was_down(tab)) 且 focused == true，hold_ms == 0：当帧立即返回 true
+    assert!(
+        th.holds_matching(
+            1_000,
+            0,
+            true,
+            &[tab],
+            |_| false,
+            |k| cfg.lookup(&foot_chain, k),
+            |w| cfg.target_opens_wheel(w),
+        ),
+        "hold_ms == 0 时新按下当帧 holds_matching 必须立即返回 true"
+    );
+
+    // 未聚焦 (focused == false) 时新按下不得误激活
+    assert!(
+        !th.holds_matching(
+            1_000,
+            0,
+            false,
+            &[tab],
+            |_| false,
+            |k| cfg.lookup(&foot_chain, k),
+            |w| cfg.target_opens_wheel(w),
+        ),
+        "窗口未聚焦时 holds_matching 必须返回 false"
+    );
+
+    let wheel_chain = cfg.with_wheel(cfg.chain("foot", false));
+    let s0 = th.step(1_000, 0, cfg.tap_ms, true, &[tab], |_| false, |k| {
+        cfg.lookup(&wheel_chain, k)
+    });
+    assert!(s0.held.iter().any(|t| matches!(t.what, What::Key(c) if c == f24)));
+    assert!(s0.held.iter().any(|t| matches!(t.what, What::Key(c) if c == f13)));
+    assert!(s0.fired.is_empty());
+
+    let s_rel = th.step(1_050, 0, cfg.tap_ms, true, &[], |k| k == tab, |k| {
+        cfg.lookup(&foot_chain, k)
+    });
+    assert!(s_rel.held.is_empty());
+    assert!(s_rel.fired.is_empty());
+}
+
+/// WHL-03: 中途截留按键调用 TapHold::cancel(code) 后，下一帧移除该键不触发 short: 目标，
+/// 且同一时刻按住的其他 TapHold 按键不受影响。
+#[test]
+fn test_whl_03_taphold_cancel_single_key_preserves_other_active_keys() {
+    let cfg = parse_clean(
+        r#"
+[options]
+tap_ms = 120
+hold_ms = 220
+
+[native]
+F21 = PICKUP
+F22 = CONTEXT
+F24 = OPEN_WHEEL_MENU ID_34B
+F13 = FRONTEND_LB GAME_MENU_TAB_LEFT
+
+[foot]
+Tab = short:key:F21 hold:key:F24 hold:key:F13
+E = short:key:F22 hold:key:F22
+"#,
+    );
+
+    let tab = vk("Tab");
+    let e = vk("E");
+    let f22 = vk("F22");
+    let chain = cfg.chain("foot", false);
+    let mut th = TapHold::default();
+
+    // t = 1000: 同时按下 Tab 与 E
+    let s0 = th.step(
+        1_000,
+        cfg.hold_ms,
+        cfg.tap_ms,
+        true,
+        &[tab, e],
+        |_| false,
+        |k| cfg.lookup(&chain, k),
+    );
+    assert!(s0.held.is_empty());
+    assert!(s0.fired.is_empty());
+
+    // t = 1080 (< hold_ms): Tab 被商店页签等中途拦截，调用单键取消 cancel(Tab)
+    th.cancel(tab);
+
+    // t = 1100 (< hold_ms): Tab 从 held 中移除，E 仍然按住 -> Tab 不得触发 short:key:F21
+    let s1 = th.step(
+        1_100,
+        cfg.hold_ms,
+        cfg.tap_ms,
+        true,
+        &[e],
+        |k| k == tab || k == e,
+        |k| cfg.lookup(&chain, k),
+    );
+    assert!(
+        s1.fired.is_empty(),
+        "cancel(Tab) 后将 Tab 移出 held 时绝不得触发 Tab 的 short: 目标"
+    );
+    assert!(s1.held.is_empty());
+
+    // t = 1150 (< hold_ms): 正常松开 E -> E 的 short:key:F22 正常触发，证明未受 cancel(Tab) 影响
+    let s2 = th.step(
+        1_150,
+        cfg.hold_ms,
+        cfg.tap_ms,
+        true,
+        &[],
+        |k| k == e,
+        |k| cfg.lookup(&chain, k),
+    );
+    assert_eq!(
+        s2.fired.len(),
+        1,
+        "同一时刻按住的另一 TapHold 键 E 在 < hold_ms 松开时必须正常触发 short: 目标"
+    );
+    assert!(matches!(s2.fired[0].0.what, What::Key(code) if code == f22));
+}
+
+// ============================================================================
+// 2.3 GRT-01: F24 占用时第 5 章格栅切割备用键自动回退
+// ============================================================================
+
+/// GRT-01: 主用 SOURCE (0x87 / F24) 优先；F24 在 [native] 或任意段 key:F24 / hold:key:F24 被占用时
+/// 自动回退空闲 FALLBACK_SOURCE (0x13 / Pause)；两者均被占用时返回 None / false。
+#[test]
+fn test_grt_01_grate_source_priority_and_pause_fallback() {
+    assert_eq!(grate::SOURCE, 0x87);
+    assert_eq!(grate::FALLBACK_SOURCE, 0x13);
+    assert_eq!(vk("F24"), grate::SOURCE);
+    assert_eq!(vk("Pause"), grate::FALLBACK_SOURCE);
+
+    // 1) F24 与 Pause 均空闲 -> 优先选择 Some(0x87)
+    {
+        let cfg = parse_clean(
+            r#"
+[native]
+Space = JUMP
+[foot]
+E = JUMP
+"#,
+        );
+        let keys = cfg.keys();
+        assert_eq!(grate::pick_source(&cfg, &keys), Some(0x87));
+        assert!(grate::available(&cfg, &keys));
+    }
+
+    // 2a) F24 在 [native] 中被使用，Pause 空闲 -> 回退 Some(0x13)
+    {
+        let cfg = parse_clean(
+            r#"
+[native]
+F24 = OPEN_WHEEL_MENU ID_34B
+[foot]
+Space = JUMP
+"#,
+        );
+        let keys = cfg.keys();
+        assert_eq!(grate::pick_source(&cfg, &keys), Some(0x13));
+        assert!(grate::available(&cfg, &keys));
+    }
+
+    // 2b) F24 在某配置段作为直通或 hold:key:F24 目标被引用，Pause 空闲 -> 回退 Some(0x13)
+    for f24_ref in ["key:F24", "hold:key:F24"] {
+        let cfg = parse_clean(&format!(
+            r#"
+[native]
+Space = JUMP
+[vehicle]
+Tab = {f24_ref}
+"#
+        ));
+        let keys = cfg.keys();
+        assert_eq!(
+            grate::pick_source(&cfg, &keys),
+            Some(0x13),
+            "配置段引用 `{f24_ref}` 时应识别 F24 已被占用并回退至 Pause (0x13)"
+        );
+        assert!(grate::available(&cfg, &keys));
+    }
+
+    // 2c) F24 作为某配置段的触发键 (在 keys 中)，Pause 空闲 -> 回退 Some(0x13)
+    {
+        let cfg = parse_clean(
+            r#"
+[native]
+Space = JUMP
+[foot]
+F24 = JUMP
+"#,
+        );
+        let keys = cfg.keys();
+        assert_eq!(grate::pick_source(&cfg, &keys), Some(0x13));
+        assert!(grate::available(&cfg, &keys));
+    }
+
+    // 3a) F24 与 Pause 均在 [native] 或配置段中被占用 -> 返回 None / available == false
+    {
+        let cfg = parse_clean(
+            r#"
+[native]
+F24 = OPEN_WHEEL_MENU ID_34B
+Pause = FRONTEND_PAUSE_ALTERNATE
+"#,
+        );
+        let keys = cfg.keys();
+        assert_eq!(grate::pick_source(&cfg, &keys), None);
+        assert!(!grate::available(&cfg, &keys));
+    }
+
+    // 3b) F24 被 hold:key:F24 引用，Pause 在其他段被 What::Key(0x13) 或作为触发键占用 -> 返回 None / false
+    for pause_usage in ["P = key:Pause", "Pause = JUMP"] {
+        let cfg = parse_clean(&format!(
+            r#"
+[native]
+F24 = OPEN_WHEEL_MENU ID_34B
+Space = JUMP
+[foot]
+Tab = hold:key:F24
+{pause_usage}
+"#
+        ));
+        let keys = cfg.keys();
+        assert_eq!(
+            grate::pick_source(&cfg, &keys),
+            None,
+            "F24 与 Pause (`{pause_usage}`) 同时占用时 pick_source 必须返回 None"
+        );
+        assert!(!grate::available(&cfg, &keys));
+    }
+}
+
+// ============================================================================
+// 2.4 INI-01 .. INI-03: 用户预设配置一致性契约
+// ============================================================================
+
+/// INI-01: 用户预设配置（F24 承载轮盘、F21 捡枪、F13 轮盘切页、X 收拔枪、foot 层 E=key:F22 且 Tab 短按捡枪/长按开轮盘）
+/// Config::parse 必须零告警。
+#[test]
+fn test_ini_01_user_preset_config_parses_with_zero_warnings() {
+    let (cfg, notes) = Config::parse(&user_preset_ini(220));
+    assert!(
+        notes.is_empty(),
+        "INI-01 用户预设配置必须零告警解析，实际告警: {notes:?}"
+    );
+
+    let tab = vk("Tab");
+    let f24 = vk("F24");
+    let x = vk("X");
+
+    // 校验 [native] 关键绑定落位符合规格描述
+    assert!(cfg
+        .keybind
+        .iter()
+        .any(|(act, k)| act == "OPEN_WHEEL_MENU" && *k == f24));
+    assert!(cfg
+        .keybind
+        .iter()
+        .any(|(act, k)| act == "ID_34B" && *k == f24));
+    assert!(cfg
+        .keybind
+        .iter()
+        .any(|(act, k)| act == "HUD_QUICK_SELECT_AUDIO_VOLUME_DECREASE" && *k == f24));
+    assert!(cfg
+        .keybind
+        .iter()
+        .any(|(act, k)| act == "TOGGLE_HOLSTER" && *k == x));
+    assert!(!cfg.keybind.iter().any(|(act, k)| {
+        *k == tab
+            && (act == "OPEN_WHEEL_MENU" || act == "ID_34B" || act == "TOGGLE_HOLSTER")
+    }));
+}
+
+/// INI-02: 在用户预设配置下，grate::pick_source(&cfg, &cfg.keys()) 必须返回 Some(0x13)。
+#[test]
+fn test_ini_02_user_preset_config_grate_falls_back_to_pause() {
+    let cfg = parse_clean(&user_preset_ini(220));
+    let keys = cfg.keys();
+    assert_eq!(
+        grate::pick_source(&cfg, &keys),
+        Some(0x13),
+        "INI-02 用户预设配置占用 F24 后，grate::pick_source 必须回退至 Some(0x13)"
+    );
+    assert!(grate::available(&cfg, &keys));
+}
+
+/// INI-03: 在用户预设配置下，"foot" 链的 Tab 绑定直通 cfg.holds_wheel 为 false，
+/// 通过 TapHold 短按仅触发 F21 (PICKUP)，长按 >= hold_ms 激活 holds_matching 并持续输出 F24 + F13。
+#[test]
+fn test_ini_03_user_preset_config_foot_tab_short_pickup_and_long_wheel() {
+    let cfg = parse_clean(&user_preset_ini(220));
+    let tab = vk("Tab");
+    let f21 = vk("F21");
+    let f24 = vk("F24");
+    let f13 = vk("F13");
+
+    let foot_chain = cfg.chain("foot", false);
+    let tab_targets: &[Target] = cfg
+        .lookup(&foot_chain, tab)
+        .expect("foot 层必须存在 Tab 绑定");
+    assert!(
+        !cfg.holds_wheel(tab_targets),
+        "INI-03 下 foot 链的 Tab 绑定直通 cfg.holds_wheel 必须为 false"
+    );
+
+    // 1) TapHold 短按 (< hold_ms) 仅触发 F21 (PICKUP)
+    {
+        let mut th = TapHold::default();
+        let _ = th.step(100, cfg.hold_ms, cfg.tap_ms, true, &[tab], |_| false, |k| {
+            cfg.lookup(&foot_chain, k)
+        });
+        let rel = th.step(200, cfg.hold_ms, cfg.tap_ms, true, &[], |k| k == tab, |k| {
+            cfg.lookup(&foot_chain, k)
+        });
+        assert!(rel.held.is_empty());
+        assert_eq!(rel.fired.len(), 1);
+        assert!(matches!(rel.fired[0].0.what, What::Key(c) if c == f21));
+    }
+
+    // 2) TapHold 长按 (>= hold_ms) 激活 holds_matching 并持续输出 F24 + F13，松开不触发 F21
+    {
+        let mut th = TapHold::default();
+        let _ = th.step(1_000, cfg.hold_ms, cfg.tap_ms, true, &[tab], |_| false, |k| {
+            cfg.lookup(&foot_chain, k)
+        });
+
+        let t_wheel = 1_000 + cfg.hold_ms;
+        assert!(th.holds_matching(
+            t_wheel,
+            cfg.hold_ms,
+            true,
+            &[tab],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+            |w| cfg.target_opens_wheel(w),
+        ));
+
+        let wheel_chain = cfg.with_wheel(cfg.chain("foot", false));
+        for &t in &[t_wheel, t_wheel + 500] {
+            let step = th.step(
+                t,
+                cfg.hold_ms,
+                cfg.tap_ms,
+                true,
+                &[tab],
+                |k| k == tab,
+                |k| cfg.lookup(&wheel_chain, k),
+            );
+            assert!(step.fired.is_empty());
+            assert_eq!(step.held.len(), 2);
+            assert!(step.held.iter().any(|t| matches!(t.what, What::Key(c) if c == f24)));
+            assert!(step.held.iter().any(|t| matches!(t.what, What::Key(c) if c == f13)));
+        }
+
+        let rel = th.step(
+            t_wheel + 600,
+            cfg.hold_ms,
+            cfg.tap_ms,
+            true,
+            &[],
+            |k| k == tab,
+            |k| cfg.lookup(&foot_chain, k),
+        );
+        assert!(rel.held.is_empty());
+        assert!(rel.fired.is_empty());
+    }
+}

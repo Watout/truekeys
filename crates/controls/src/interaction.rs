@@ -422,46 +422,6 @@ mod tests {
     }
 
     #[test]
-    fn a_short_native_reload_never_punches_and_an_uninterrupted_hold_does() {
-        let cfg = stock();
-        let hints = configured(&cfg);
-        let chain = cfg.chain("foot", false);
-        let key = cfg.keybind.iter().find(|(a, _)| a == "RELOAD").unwrap().1;
-        for duration in [1, cfg.hold_ms - 1, cfg.hold_ms, cfg.hold_ms + 400] {
-            let mut presses = Presses::default();
-            assert_eq!(presses.press(&cfg, &chain, &hints, key, 100), None);
-            assert!(presses.armed_reload(&cfg, &chain, key, 100));
-            assert!(presses.lookup(&cfg, &chain, key).unwrap().is_empty());
-            presses.update_reloads(true, &hints, 100 + duration);
-            assert_eq!(
-                alias(presses.lookup(&cfg, &chain, key).unwrap(), "F23"),
-                duration >= cfg.hold_ms,
-            );
-            assert_eq!(presses.finish_frame(&cfg, Some(&chain), &hints, &[], 101 + duration), None);
-            assert!(alias(presses.lookup(&cfg, &chain, key).unwrap(), "F23"));
-        }
-    }
-
-    #[test]
-    fn entering_foot_with_reload_down_waits_for_a_new_press() {
-        let cfg = stock();
-        let hints = configured(&cfg);
-        let chain = cfg.chain("foot", false);
-        let key = key_code("R").unwrap();
-        let mut presses = Presses::default();
-        presses.carry_reload(&cfg, &chain, key);
-        for now in [100, 100 + cfg.hold_ms, 900] {
-            presses.update_reloads(true, &hints, now);
-            assert!(presses.lookup(&cfg, &chain, key).unwrap().is_empty());
-            assert_eq!(presses.finish_frame(&cfg, Some(&chain), &hints, &[key], now), None);
-        }
-        assert_eq!(presses.finish_frame(&cfg, Some(&chain), &hints, &[], 910), None);
-        assert!(presses.armed_reload(&cfg, &chain, key, 950));
-        presses.update_reloads(true, &hints, 950 + cfg.hold_ms);
-        assert!(alias(presses.lookup(&cfg, &chain, key).unwrap(), "F23"));
-    }
-
-    #[test]
     fn a_carried_key_cannot_replace_an_existing_hold_prompt() {
         let cfg = stock();
         let chain = cfg.chain("foot", false);

@@ -81,6 +81,9 @@ mod phone_scroll;
 mod tap_hold;
 #[cfg_attr(test, allow(dead_code))]
 mod vodka;
+#[cfg(test)]
+#[path = "../spec_tests/contract_tests.rs"]
+mod contract_tests;
 /// The native mouse look's call sites are redirected (camera.rs).
 #[cfg(not(test))]
 static LOOK_HOOKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

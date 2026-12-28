@@ -87,19 +87,6 @@ mod tests {
         matches!(id, TRIGGER | MOVE | ATTACK)
     }
     #[test]
-    fn the_internal_key_must_be_free_in_all_layers_and_aliases() {
-        use crate::config::Config;
-        let ini = include_str!("../../../config/truekeys.ini");
-        let cfg = Config::parse(ini).0;
-        assert!(available(&cfg, &cfg.keys()));
-        let melee = Config::parse("[native]\nF23 = MELEE_ATTACK\n[melee]\nMouse1 = key:F23").0;
-        assert!(available(&melee, &melee.keys()));
-        for changed in ["[native]\nF24 = ATTACK", "[foot]\nF24 = JUMP", "[car]\nZ = key:F24"] {
-            let other = Config::parse(changed).0;
-            assert!(!available(&other, &other.keys()), "{changed}");
-        }
-    }
-    #[test]
     fn physical_keys_are_not_assumed_and_release_is_neutral() {
         let mut g = Grate::default();
         for (a, d, x) in [
