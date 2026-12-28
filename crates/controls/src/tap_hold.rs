@@ -14,7 +14,7 @@
 
 use alloc::vec::Vec;
 
-use crate::config::Target;
+use crate::config::{Target, What};
 
 /// Whether a binding list uses `short:` or `hold:` targets.
 pub fn uses_short_or_hold(targets: &[Target]) -> bool {
@@ -46,6 +46,42 @@ pub struct TapHold {
 impl TapHold {
     pub fn clear(&mut self) {
         self.entries.clear();
+    }
+
+    /// Drops a single key's pending `short:` / `hold:` entry without firing its `short:` target.
+    pub fn cancel(&mut self, code: u16) {
+        self.entries.retain(|e| e.code != code);
+    }
+
+    /// Whether any held key is actively holding (or, for `hold_ms == 0`, freshly pressing) a
+    /// `hold:` target matching `pred` on this frame, before [`TapHold::step`] advances state.
+    pub fn holds_matching<'a>(
+        &self,
+        now: u64,
+        hold_ms: u64,
+        focused: bool,
+        held: &[u16],
+        was_down: impl Fn(u16) -> bool,
+        lookup: impl Fn(u16) -> Option<&'a [Target]>,
+        pred: impl Fn(&What) -> bool,
+    ) -> bool {
+        if !focused {
+            return false;
+        }
+        held.iter().copied().any(|code| {
+            if let Some(e) = self.entries.iter().find(|e| e.code == code) {
+                lookup(code).is_some_and(uses_short_or_hold)
+                    && (e.entered_hold || now.saturating_sub(e.pressed_at) >= hold_ms)
+                    && e.targets.iter().any(|t| t.hold && pred(&t.what))
+            } else {
+                hold_ms == 0
+                    && !was_down(code)
+                    && lookup(code).is_some_and(|targets| {
+                        uses_short_or_hold(targets)
+                            && targets.iter().any(|t| t.hold && pred(&t.what))
+                    })
+            }
+        })
     }
 
     /// Advances all tracked `short:` / `hold:` keys for one frame.

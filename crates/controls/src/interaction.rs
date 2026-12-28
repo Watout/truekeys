@@ -228,20 +228,20 @@ impl Presses {
         self.0.iter().any(|guard| guard.pending_tap.is_some() || guard.armed_hold.is_some())
     }
 
-    /// A firearm has no reload prompt. The native key is already down.
-    /// Delay just its plain, added melee key so a tap can reload near a target.
-    pub fn armed_reload(&mut self, cfg: &Config, chain: &[usize], code: u16, now: u64) -> bool {
-        self.guard_reload(cfg, chain, code, Some(now))
+    /// A firearm has no reload prompt. Keep the native key and suppress its
+    /// plain added melee alias for the entire hold so reloading never strikes.
+    pub fn armed_reload(&mut self, cfg: &Config, chain: &[usize], code: u16, _now: u64) -> bool {
+        self.guard_reload(cfg, chain, code)
     }
 
     /// A key already down on returning to foot has no new press to time.
     /// Keep the native key, but require a fresh press for the extra strike.
     pub fn carry_reload(&mut self, cfg: &Config, chain: &[usize], code: u16) {
-        self.guard_reload(cfg, chain, code, None);
+        self.guard_reload(cfg, chain, code);
     }
 
-    fn guard_reload(&mut self, cfg: &Config, chain: &[usize], code: u16, pressed_at: Option<u64>) -> bool {
-        if self.0.iter().any(|g| g.code == code) || cfg.hold_ms == 0 {
+    fn guard_reload(&mut self, cfg: &Config, chain: &[usize], code: u16) -> bool {
+        if self.0.iter().any(|g| g.code == code) {
             return false;
         }
         let Some(("foot", [target])) = cfg.lookup_with_source(chain, code) else { return false };
@@ -263,14 +263,13 @@ impl Presses {
             source: "foot",
             filtered: Vec::new(),
             pending_tap: None,
-            armed_hold: pressed_at.map(|at| at.saturating_add(cfg.hold_ms)),
+            armed_hold: None,
         });
         true
     }
 
-    /// Let an uninterrupted hold through at the configured threshold.
-    /// A different context or a newly visible prompt cancels the delayed
-    /// attack, keeping the key guarded until release.
+    /// Keep reload guards (`armed_hold: None`) active until physical release.
+    /// If any delayed hold deadline were present, drop it when due or disarm on context/prompt change.
     pub fn update_reloads(&mut self, active: bool, hints: &Hints, now: u64) {
         self.0.retain_mut(|guard| {
             let Some(deadline) = guard.armed_hold else { return true };
@@ -335,6 +334,7 @@ impl Presses {
         self.press_with_swing(cfg, chain, hints, code, now, None)
     }
 
+    #[cfg(test)]
     pub fn press_with_swing(
         &mut self,
         cfg: &Config,
@@ -343,6 +343,19 @@ impl Presses {
         code: u16,
         now: u64,
         swing: Option<u16>,
+    ) -> Option<String> {
+        self.press_with_swing_armed(cfg, chain, hints, code, now, swing, false)
+    }
+
+    pub fn press_with_swing_armed(
+        &mut self,
+        cfg: &Config,
+        chain: &[usize],
+        hints: &Hints,
+        code: u16,
+        now: u64,
+        swing: Option<u16>,
+        armed_firearm: bool,
     ) -> Option<String> {
         if self.0.iter().any(|guard| guard.code == code) {
             return None;
@@ -371,7 +384,8 @@ impl Presses {
             source,
             filtered,
             armed_hold: None,
-            pending_tap: hold.then_some((alias, now.saturating_add(cfg.hold_ms))),
+            pending_tap: (!armed_firearm && hold)
+                .then_some((alias, now.saturating_add(cfg.hold_ms))),
         });
         Some(label)
     }

@@ -2,13 +2,28 @@
 //! Only consult read stamps after the pair of prompts appears. Never infer
 //! the scene from physical A/D or a click (bindings may have been edited).
 pub const MOVE: usize = 0x041;
-// F23 drives unarmed melee. Use F24 only as an internal event, and only
-// when free. The player still uses the configured on-foot directions.
+// F23 drives unarmed melee. Use F24 as an internal event when free, and fall
+// back to Pause when F24 is already used by the configuration.
 pub const SOURCE: u16 = 0x87;
+pub const FALLBACK_SOURCE: u16 = 0x13;
+
+fn source_free(cfg: &crate::config::Config, keys: &[u16], code: u16) -> bool {
+    !keys.contains(&code)
+        && !cfg.sections.iter().flat_map(|s| &s.binds).any(|(_, ts)| {
+            ts.iter()
+                .any(|t| matches!(t.what, crate::config::What::Key(k) if k == code))
+        })
+}
+
+pub fn pick_source(cfg: &crate::config::Config, keys: &[u16]) -> Option<u16> {
+    [SOURCE, FALLBACK_SOURCE]
+        .into_iter()
+        .find(|&code| source_free(cfg, keys, code))
+}
+
+#[cfg(test)]
 pub fn available(cfg: &crate::config::Config, keys: &[u16]) -> bool {
-    !keys.contains(&SOURCE) && !cfg.sections.iter().flat_map(|s| &s.binds).any(|(_, ts)| {
-        ts.iter().any(|t| matches!(t.what, crate::config::What::Key(SOURCE)))
-    })
+    pick_source(cfg, keys).is_some()
 }
 // The HUD often only builds one pair of labels for BOTH rows. Keep checking
 // for the second row through the intervening animation. Do not keep sending.
@@ -27,12 +42,40 @@ pub struct Grate {
     x: f32,
     pub watching: bool,
     pub available: bool,
+    pub source: Option<u16>,
     pub mapped: bool,
     sent: f32,
+    pending_release: Option<u16>,
     last_scene: Option<u32>,
 }
 
 impl Grate {
+    /// Updates the internal grate source key. If it changes while an axis value
+    /// was already sent on the previous key, queues a `0.0` release for that old
+    /// source so it is not left stuck down. Returns whether `source` changed.
+    pub fn set_source(&mut self, next: Option<u16>) -> bool {
+        if self.source == next {
+            return false;
+        }
+        self.mapped = false;
+        if self.transition(false).is_some() {
+            if let Some(old) = self.source {
+                self.pending_release = Some(old);
+            }
+        }
+        self.source = next;
+        self.available = next.is_some();
+        true
+    }
+
+    pub fn take_pending_release(&mut self) -> Option<u16> {
+        self.pending_release.take()
+    }
+
+    pub fn clear_pending_release(&mut self) {
+        self.pending_release = None;
+    }
+
     pub fn step(
         &mut self,
         frame: u32,

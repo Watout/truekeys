@@ -1036,16 +1036,22 @@ impl Config {
         chain
     }
 
-    /// Whether `targets` hold the pad's LB (the weapon wheel button) while the key is down.
-    pub fn holds_wheel(targets: &[Target]) -> bool {
+    /// Whether `what` opens the weapon wheel (pad LB, positive `OPEN_WHEEL_MENU`, or a native
+    /// key alias bound to `OPEN_WHEEL_MENU`).
+    pub fn target_opens_wheel(&self, what: &What) -> bool {
+        match what {
+            What::Pad(p) => *p == Pad::Button(0x2),
+            What::Action(n, _, v) => n == "OPEN_WHEEL_MENU" && *v > 0.0,
+            What::Key(vk) => self.keybind.iter().any(|(n, kc)| n == "OPEN_WHEEL_MENU" && kc == vk),
+            What::Layer(_) | What::Level(_) | What::Weapon(_) => false,
+        }
+    }
+
+    /// Whether `targets` directly hold the weapon wheel while the key is down (ignoring
+    /// `tap:` / `short:` / `hold:` / `toggle:` targets).
+    pub fn holds_wheel(&self, targets: &[Target]) -> bool {
         targets.iter().any(|t| {
-            !t.tap
-                && !t.short
-                && match &t.what {
-                    What::Pad(p) => *p == Pad::Button(0x2),
-                    What::Key(_) | What::Layer(_) | What::Level(_) | What::Weapon(_) => false,
-                    What::Action(n, _, _) => n == "OPEN_WHEEL_MENU",
-                }
+            !t.tap && !t.short && !t.hold && !t.toggle && self.target_opens_wheel(&t.what)
         })
     }
 

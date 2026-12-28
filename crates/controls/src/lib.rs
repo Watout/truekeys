@@ -1057,7 +1057,12 @@ mod game {
             self.live.append_status(&mut self.status);
             self.write_status();
             self.keys = cfg.keys();
-            self.grate.available = crate::grate::available(&cfg, &self.keys);
+            let next_source = crate::grate::pick_source(&cfg, &self.keys);
+            if self.grate.set_source(next_source) {
+                if let Some(src) = next_source.filter(|&s| s != crate::grate::SOURCE) {
+                    self.log.line(&alloc::format!("GRATE F24 in use, falling back to {}", config::key_name(src)));
+                }
+            }
             self.tap_hold.clear();
             self.pressure_toggle.rebind(self.cfg.pressure_key, cfg.pressure_key, self.rings_opened);
             self.interaction_presses.reload(&cfg);
@@ -1519,9 +1524,10 @@ mod game {
             // A single signed native source, bound with the other keys up front.
             // Replacing a list while cutting can invalidate the mission's listeners.
             let cut = crate::grate::MOVE;
-            let use_spare = k.grate.available && !want.is_empty() && !want.contains_key(&cut) && !want_axis.contains_key(&cut);
-            if use_spare {
-                want.insert(cut, crate::grate::SOURCE);
+            let grate_source = k.grate.source.filter(|_| k.grate.available);
+            let use_spare = grate_source.is_some() && !want.is_empty() && !want.contains_key(&cut) && !want_axis.contains_key(&cut);
+            if let (true, Some(source)) = (use_spare, grate_source) {
+                want.insert(cut, source);
             }
             // Not while the game has a full rebind pending (it would replace the mappings).
             // SAFETY: a flag byte in the mapped image.
@@ -1585,6 +1591,7 @@ mod game {
                             // No matching key-up belongs to a different device.
                             k.virt_down.clear();
                             k.grate.transition(false);
+                            k.grate.clear_pending_release();
                         },
                     ) {
                         if !k.kb_filtered && host::native::on() {
@@ -1739,7 +1746,9 @@ mod game {
                 }
                 k.grate.mapped = use_spare && !rebind_pending && !k.lists_pad
                     && k.kb_dev < 32 && mapper_has_device(base_now + MAPPER, k.kb_dev)
-                    && k.keybound.get(&cut).is_some_and(|(key, lists)| *key == crate::grate::SOURCE && !lists.is_empty());
+                    && grate_source.is_some_and(|source| {
+                        k.keybound.get(&cut).is_some_and(|(key, lists)| *key == source && !lists.is_empty())
+                    });
                 // Once per load: every action's bindings as the game set them up (the game's own
                 // lists, not the mod's), to truekeys-bindings-dump.tsv: id, name, then per mapping
                 // `kind:binding=source[+second][/third] ...` (kind = the descriptor's vtable RVA).
@@ -2188,6 +2197,7 @@ mod game {
         }
         if pad_mode || overlay {
             held.clear();
+            k.tap_hold.clear();
         }
         if overlay {
             k.wheel_queue = 0;
@@ -2659,12 +2669,19 @@ mod game {
         let rev_key = k.shop_throttle_key.filter(|_| state == "car" && (shop_tabs || shop_accept));
         runtime::set_shop_hints(shop_tabs, shop_accept, rev_key);
         // Consume the rev key here so a rev does not also open the wheel or press its menu target.
+        let mut swallowed: Vec<u16> = Vec::new();
         let rev = rev_key.is_some_and(|key| held.contains(&key));
         if let Some(key) = rev_key {
-            held.retain(|&code| code != key);
+            if held.contains(&key) {
+                swallowed.push(key);
+                k.tap_hold.cancel(key);
+                held.retain(|&code| code != key);
+            }
         }
-        if shop_tabs {
+        if shop_tabs && held.contains(&0x09) {
             // In this shop context Q reaches the old Tab binding.
+            swallowed.push(0x09);
+            k.tap_hold.cancel(0x09);
             held.retain(|&code| code != 0x09);
         }
         let picker_was = k.picker_open;
@@ -2791,27 +2808,78 @@ mod game {
             hooks::MUTED_HOLSTER.store(blocked, Ordering::Relaxed);
             k.log.line(if blocked != 0 { "VIEWFINDER flash only" } else { "VIEWFINDER holster restored" });
         }
-        // A key holding the weapon wheel (Tab = pad:LB): the [wheel] section first, no aim layer.
-        let wheel_key = !arcade && held.iter().any(|&c| {
-            if flash == Some(c) { return false; }
-            k.cfg.lookup(&chain, c).is_some_and(Config::holds_wheel)
-                || k.cfg.keybind.iter().any(|(n, kc)| *kc == c && n == "OPEN_WHEEL_MENU")
-        }) && !photo;
+        // A key holding the weapon wheel (direct binding or a `hold:` target past `hold_ms`):
+        // put the [wheel] section first and drop the aim layer on the same frame.
+        // Pre-apply layers independent of `wheel_key` so `holds_matching` agrees with `tap_hold.step`.
+        let mut pre_layers: Vec<String> = Vec::new();
+        for (_, ts) in &k.toggled {
+            for t in ts {
+                if let What::Layer(n) = &t.what {
+                    pre_layers.push(n.clone());
+                }
+            }
+        }
+        for (on, n) in [(on_map, "map"), (lockpick, "minigame"), (pool_ball, "pool_ball"), (pool_cue, "pool_cue"), (photo, "photo")] {
+            if on && k.cfg.has_section(n) && !pre_layers.iter().any(|l| l == n) {
+                pre_layers.push(String::from(n));
+            }
+        }
+        let wheel_candidates: Vec<u16> = held
+            .iter()
+            .copied()
+            .filter(|&c| flash != Some(c) && !k.arcade_buttons.owns(c) && !(phone_here && phone_mouse(c)))
+            .collect();
+        let direct_wheel = !arcade
+            && !photo
+            && held.iter().any(|&c| {
+                if flash == Some(c) {
+                    return false;
+                }
+                k.cfg.lookup(&chain, c).is_some_and(|ts| k.cfg.holds_wheel(ts))
+                    || k.cfg.keybind.iter().any(|(n, kc)| *kc == c && n == "OPEN_WHEEL_MENU")
+            });
+        let mut wheel_hold_keys: Vec<u16> = Vec::new();
+        if !arcade && !photo && !direct_wheel && !wheel_candidates.is_empty() {
+            let mut probe_chain = chain.clone();
+            for n in &pre_layers {
+                probe_chain = k.cfg.with_layer(probe_chain, n);
+            }
+            let probe_layer_keys: Vec<u16> = wheel_candidates
+                .iter()
+                .copied()
+                .filter(|c| !k.talk_shut.contains(c))
+                .collect();
+            let (probe_chain, _) = k.cfg.with_held_layers(probe_chain, &pre_layers, &probe_layer_keys);
+            for &c in &wheel_candidates {
+                if k.tap_hold.holds_matching(
+                    now,
+                    k.cfg.hold_ms,
+                    focus.is_some(),
+                    &[c],
+                    |kc| k.down.get(&kc).copied().unwrap_or(false),
+                    |kc| {
+                        crate::picker::route(
+                            &k.cfg,
+                            kc,
+                            list_open,
+                            k.interaction_presses.lookup(&k.cfg, &probe_chain, kc),
+                        )
+                    },
+                    |w| k.cfg.target_opens_wheel(w),
+                ) {
+                    wheel_hold_keys.push(c);
+                }
+            }
+        }
+        let wheel_key = direct_wheel || !wheel_hold_keys.is_empty();
         if wheel_key {
             chain = k.cfg.with_wheel(k.cfg.chain(binding_state, false));
             k.wheel_key_ms = now;
         }
         runtime::set_wheel_open(wheel_key);
         let aim = aim && !wheel_key;
-        // `layer:` sections: from toggles that are on, then from held keys.
-        let mut layers: Vec<String> = Vec::new();
-        for (_, ts) in &k.toggled {
-            for t in ts {
-                if let What::Layer(n) = &t.what {
-                    layers.push(n.clone());
-                }
-            }
-        }
+        // `layer:` sections: from toggles that are on, melee, fixed state layers, then held keys.
+        let mut layers = pre_layers;
         let melee_ready = !photo && !arcade && !viewfinder && state == "foot" && !wheel_key && !phone_here && k.cfg.has_section("melee");
         let melee = melee_ready && close_range.melee_layer(gun, aim);
         let (skip_native, skip_alias) = k.attack_press.step(
@@ -2825,12 +2893,6 @@ mod game {
         }
         if melee {
             layers.insert(0, String::from("melee"));
-        }
-        // The world map, the lockpick minigames and the cue ball have sections of their own, as layers.
-        for (on, n) in [(on_map, "map"), (lockpick, "minigame"), (pool_ball, "pool_ball"), (pool_cue, "pool_cue"), (photo, "photo")] {
-            if on && k.cfg.has_section(n) && !layers.iter().any(|l| l == n) {
-                layers.push(String::from(n));
-            }
         }
         for n in &layers {
             chain = k.cfg.with_layer(chain, n);
@@ -3041,14 +3103,15 @@ mod game {
         // The break-in prompt owns its ordinary melee alias. Read it once
         // here, before guarding a shared firearm reload key.
         let door_hint = door_widget.or(runtime::take_door_hint());
-        let reload_ready = watch_interactions && !arcade && keyboard_live && gun && k.hand_raw.flatten().is_some()
+        let armed_firearm = k.weapons_ok && gun && close_range != crate::weapons::CloseRange::ThrowableMelee;
+        let reload_ready = watch_interactions && !arcade && keyboard_live && armed_firearm
             && !phone_here && !wheel_key && !minigame && !viewfinder && layers.is_empty()
             && !k.picker_open && !shop_tabs && !shop_accept && !pool_shot && !pool_ball && !pool_cue
             && !k.pressure_held && !k.fishing_active && door_hint != Some(true) && !k.door.ready();
         k.interaction_presses.update_reloads(reload_ready, &runtime::INTERACTIONS, now);
-        // A click owned by the phone or arcade must not wind up a remapped pedal.
+        // A click owned by the phone, arcade, or viewfinder flash must not route elsewhere.
         let routed_held: Vec<u16> = held.iter().copied()
-            .filter(|&c| !k.arcade_buttons.owns(c) && !(phone_here && phone_mouse(c))).collect();
+            .filter(|&c| flash != Some(c) && !k.arcade_buttons.owns(c) && !(phone_here && phone_mouse(c))).collect();
         let driving = binding_state == "car" && kind == 0 && keyboard_live && !overlay && !minigame && throttle > 0.0;
         let ramp = k.car_throttle.step(now, driving, &k.cfg, &chain, &routed_held);
         for &code in &held {
@@ -3067,8 +3130,8 @@ mod game {
             }
             let pressed = !k.down.get(&code).copied().unwrap_or(false);
             if pressed && watch_interactions && !arcade {
-                if let Some(label) = k.interaction_presses.press_with_swing(
-                    &k.cfg, &chain, &runtime::INTERACTIONS, code, now, skip_native,
+                if let Some(label) = k.interaction_presses.press_with_swing_armed(
+                    &k.cfg, &chain, &runtime::INTERACTIONS, code, now, skip_native, armed_firearm,
                 ) {
                     if k.interaction_presses.awaiting_release_for(code) {
                         host::log::line(format_args!("truekeys: {label} prompt, melee only on short release"));
@@ -3076,7 +3139,7 @@ mod game {
                         host::log::line(format_args!("truekeys: {label} prompt, guarding against extra melee until release"));
                     }
                 } else if reload_ready && k.interaction_presses.armed_reload(&k.cfg, &chain, code, now) {
-                    host::log::line(format_args!("truekeys: firearm reload, hold for melee"));
+                    host::log::line(format_args!("truekeys: firearm reload, guarding against extra melee until release"));
                 }
             } else if entered_foot && reload_ready {
                 k.interaction_presses.carry_reload(&k.cfg, &chain, code);
@@ -3147,6 +3210,13 @@ mod game {
             k.key_taps.push((alias, now, now + k.cfg.tap_ms));
             host::log::line(format_args!("truekeys: hold prompt, short release, sending melee tap"));
         }
+        let chain_no_wheel = (!wheel_hold_keys.is_empty()).then(|| {
+            let mut base_chain = k.cfg.chain(binding_state, false);
+            for n in &layers {
+                base_chain = k.cfg.with_layer(base_chain, n);
+            }
+            base_chain
+        });
         let tap_hold_step = k.tap_hold.step(
             now,
             k.cfg.hold_ms,
@@ -3154,8 +3224,18 @@ mod game {
             focus.is_some(),
             &routed_held,
             |c| k.down.get(&c).copied().unwrap_or(false),
-            |c| crate::picker::route(&k.cfg, c, list_open,
-                k.interaction_presses.lookup(&k.cfg, &chain, c)),
+            |c| {
+                let lookup_chain = match &chain_no_wheel {
+                    Some(no_wheel) if wheel_hold_keys.contains(&c) => no_wheel.as_slice(),
+                    _ => chain.as_slice(),
+                };
+                crate::picker::route(
+                    &k.cfg,
+                    c,
+                    list_open,
+                    k.interaction_presses.lookup(&k.cfg, lookup_chain, c),
+                )
+            },
         );
         for t in &tap_hold_step.held {
             match &t.what {
@@ -4032,10 +4112,19 @@ mod game {
             // Do not publish a second copy of the same direction over the queued event.
             drive.retain(|d| d.id != crate::grate::MOVE);
         }
-        if let Some(value) = k.grate.transition(k.kb_dev < 32) {
-            if k.kb_dev < 32 {
+        if k.kb_dev < 32 {
+            if let Some(old) = k.grate.take_pending_release() {
                 // SAFETY: same registered device and queue as push_key above.
-                unsafe { push_value(base, k.kb_dev, crate::grate::SOURCE, value); }
+                unsafe { push_value(base, k.kb_dev, old, 0.0); }
+                if k.cfg.log_reads {
+                    k.log.line(&alloc::format!("GRATE release old source={old:#x}"));
+                }
+            }
+        }
+        if let Some(value) = k.grate.transition(k.kb_dev < 32) {
+            if let (true, Some(source)) = (k.kb_dev < 32, k.grate.source) {
+                // SAFETY: same registered device and queue as push_key above.
+                unsafe { push_value(base, k.kb_dev, source, value); }
                 if k.cfg.log_reads {
                     k.log.line(&alloc::format!("GRATE axis={value}"));
                 }
@@ -4315,6 +4404,9 @@ mod game {
         }
         k.down.clear();
         for code in held {
+            k.down.insert(code, true);
+        }
+        for code in swallowed {
             k.down.insert(code, true);
         }
     }
