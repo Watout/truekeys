@@ -183,23 +183,68 @@ fn fidelityfx_slot(dir: &Path) -> std::io::Result<Loader> {
 }
 
 fn asi_slot(mods_dir: &Path) -> std::io::Result<Loader> {
-    loader_kind(&mods_dir.join(ASI), "", payload::ASI_LEN, payload::ASI_SHA256)
+    let path = mods_dir.join(ASI);
+    if path.symlink_metadata().is_ok() && !path.is_file() {
+        return Ok(Loader::Unknown);
+    }
+    loader_kind(&path, "", payload::ASI_LEN, payload::ASI_SHA256)
 }
 
-fn validate_asi_mods(mods_dir: &Path) -> std::io::Result<()> {
+/// Trims surrounding whitespace and expands `%VAR%` environment-variable references when defined.
+pub fn resolve_asi_mods(raw: &Path) -> PathBuf {
+    let Some(s) = raw.to_str() else {
+        return raw.to_path_buf();
+    };
+    let mut rest = s.trim();
+    let mut out = std::ffi::OsString::with_capacity(rest.len());
+    while let Some(start) = rest.find('%') {
+        out.push(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(rel_end) = after.find('%') else {
+            out.push(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let var_name = &after[..rel_end];
+        if !var_name.is_empty() {
+            if let Some(val) = std::env::var_os(var_name) {
+                out.push(val);
+                rest = &after[rel_end + 1..];
+                continue;
+            }
+        }
+        out.push("%");
+        rest = after;
+    }
+    out.push(rest);
+    PathBuf::from(out)
+}
+
+fn check_asi_mods_name(mods_dir: &Path) -> std::io::Result<()> {
     if mods_dir.as_os_str().is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             tr("mods folder path is empty"),
         ));
     }
-    if mods_dir.exists() {
-        if !mods_dir.is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                tr_format!("mods path {} is a file, not a folder", mods_dir.display()),
-            ));
-        }
+    if mods_dir.extension().is_some_and(|e| e.eq_ignore_ascii_case("asi")) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            tr_format!("mods path {} looks like an .asi file; pick the host's mods folder instead", mods_dir.display()),
+        ));
+    }
+    if mods_dir.exists() && !mods_dir.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            tr_format!("mods path {} is a file, not a folder", mods_dir.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_asi_mods(mods_dir: &Path) -> std::io::Result<()> {
+    check_asi_mods_name(mods_dir)?;
+    if mods_dir.is_dir() {
         return Ok(());
     }
     let parent_ok = match mods_dir.parent() {
@@ -214,6 +259,17 @@ fn validate_asi_mods(mods_dir: &Path) -> std::io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Validates and inspects a native host `mods` folder (`<mods>/truekeys.asi`).
+pub fn inspect_asi_slot(raw_mods_dir: &Path) -> std::io::Result<Loader> {
+    let mods_dir = resolve_asi_mods(raw_mods_dir);
+    validate_asi_mods(&mods_dir)?;
+    if mods_dir.is_dir() {
+        asi_slot(&mods_dir)
+    } else {
+        Ok(Loader::Missing)
+    }
 }
 
 fn runtime_slot(dir: &Path) -> std::io::Result<Loader> {
@@ -323,12 +379,7 @@ pub fn inspect(dir: &Path) -> std::io::Result<Status> {
 pub fn inspect_with_options(dir: &Path, options: &Options) -> std::io::Result<Status> {
     let mut st = inspect(dir)?;
     if let Some(mods_dir) = options.asi_mods.as_deref() {
-        validate_asi_mods(mods_dir)?;
-        st.asi = Some(if mods_dir.is_dir() {
-            asi_slot(mods_dir)?
-        } else {
-            Loader::Missing
-        });
+        st.asi = Some(inspect_asi_slot(mods_dir)?);
     }
     Ok(st)
 }
@@ -575,8 +626,9 @@ fn install_checked(dir: &Path, st: &Status, options: &Options, log: &mut Vec<Str
         return Err(tr("no supported game exe in this folder (truekeys supports one build; see the README)").into());
     };
     let vodka_on = options.vodka.unwrap_or(st.vodka);
-    if let Some(mods_dir) = options.asi_mods.as_deref() {
-        validate_asi_mods(mods_dir).map_err(|e| e.to_string())?;
+    if let Some(raw_mods_dir) = options.asi_mods.as_deref() {
+        let mods_dir = resolve_asi_mods(raw_mods_dir);
+        validate_asi_mods(&mods_dir).map_err(|e| e.to_string())?;
         // Before anything in either folder changes: verify the ASI payload, settings and slots.
         let asi = payload::asi()?;
         check_settings(dir, (vodka_on || st.vodka).then_some(vodka_on))?;
@@ -597,7 +649,7 @@ fn install_checked(dir: &Path, st: &Status, options: &Options, log: &mut Vec<Str
         }
         log.push(tr_format!("game: {} (supported build)", file_name(game)));
         if !mods_dir.is_dir() {
-            fs::create_dir_all(mods_dir).map_err(|e| tr_format!("creating {}: {e}", mods_dir.display(), e = e))?;
+            fs::create_dir_all(&mods_dir).map_err(|e| tr_format!("creating {}: {e}", mods_dir.display(), e = e))?;
         }
         let asi_path = mods_dir.join(ASI);
         let tmp = asi_path.with_extension("truekeys-tmp");
@@ -721,20 +773,18 @@ pub fn uninstall(dir: &Path, config: Option<&Path>, log: &mut Vec<String>) -> Re
 pub fn uninstall_with_options(dir: &Path, options: &Options, log: &mut Vec<String>) -> Result<(), String> {
     let err = |what: &str, e: std::io::Error| format!("{what}: {e}");
     let mut st = inspect(dir).map_err(|e| err(tr("reading the folder"), e))?;
-    if let Some(mods_dir) = options.asi_mods.as_deref() {
-        if mods_dir.as_os_str().is_empty() {
-            return Err(tr("mods folder path is empty").into());
-        }
-        if mods_dir.exists() && !mods_dir.is_dir() {
-            return Err(tr_format!("mods path {} is a file, not a folder", mods_dir.display()));
-        }
+    let mut resolved = options.clone();
+    if let Some(raw_mods_dir) = options.asi_mods.as_deref() {
+        let mods_dir = resolve_asi_mods(raw_mods_dir);
+        check_asi_mods_name(&mods_dir).map_err(|e| e.to_string())?;
         st.asi = Some(if mods_dir.is_dir() {
-            asi_slot(mods_dir).map_err(|e| err(tr("reading the folder"), e))?
+            asi_slot(&mods_dir).map_err(|e| err(tr("reading the folder"), e))?
         } else {
             Loader::Missing
         });
+        resolved.asi_mods = Some(mods_dir);
     }
-    uninstall_checked(dir, &st, options, log)
+    uninstall_checked(dir, &st, &resolved, log)
 }
 
 fn uninstall_checked(dir: &Path, st: &Status, options: &Options, log: &mut Vec<String>) -> Result<(), String> {
@@ -1545,6 +1595,67 @@ mod tests {
         assert!(install_checked(&game_dir, &foreign, &options, &mut vec![]).is_err());
         uninstall_with_options(&game_dir, &options, &mut vec![]).unwrap();
         assert_eq!(fs::read(mods_dir.join(ASI)).unwrap(), b"foreign asi");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn resolve_and_validate_asi_mods_expands_env_and_rejects_bad_paths() {
+        let d = folder("asi-path-validation");
+        let game_dir = d.join("game");
+        let host_dir = d.join("Suspect");
+        let mods_dir = host_dir.join("mods");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(&mods_dir).unwrap();
+
+        // Pure whitespace path is rejected.
+        assert!(inspect_asi_slot(Path::new("   ")).is_err());
+        assert!(uninstall_with_options(&game_dir, &Options { asi_mods: Some(PathBuf::from("  \t ")), ..Default::default() }, &mut vec![]).is_err());
+
+        // Path ending in .asi (whether or not the file exists) is rejected cleanly.
+        let asi_file_path = mods_dir.join(ASI);
+        let err = inspect_asi_slot(&asi_file_path).unwrap_err().to_string();
+        assert!(err.contains(".asi"), "{err}");
+        assert!(uninstall_with_options(&game_dir, &Options { asi_mods: Some(asi_file_path.clone()), ..Default::default() }, &mut vec![]).is_err());
+        fs::write(&asi_file_path, payload::asi().unwrap()).unwrap();
+        assert!(inspect_asi_slot(&asi_file_path).is_err());
+        fs::remove_file(&asi_file_path).unwrap();
+
+        // A directory named `truekeys.asi` inside mods_dir is reported as Loader::Unknown, not Missing.
+        fs::create_dir(&asi_file_path).unwrap();
+        assert_eq!(inspect_asi_slot(&mods_dir).unwrap(), Loader::Unknown);
+        let mut st_dir = inspect_with_options(&game_dir, &Options { asi_mods: Some(mods_dir.clone()), ..Default::default() }).unwrap();
+        assert_eq!(st_dir.asi, Some(Loader::Unknown));
+        st_dir.game = Some(game_dir.join("game.exe"));
+        assert!(install_checked(&game_dir, &st_dir, &Options { asi_mods: Some(mods_dir.clone()), ..Default::default() }, &mut vec![]).is_err());
+        fs::remove_dir(&asi_file_path).unwrap();
+
+        // %VAR% expansion works (using a real existing env var like TEMP/TMP or PATH root, plus unknown vars preserved).
+        let (var_name, var_val) = ["TEMP", "TMP", "LOCALAPPDATA", "HOME"]
+            .into_iter()
+            .find_map(|k| std::env::var_os(k).map(|v| (k, PathBuf::from(v))))
+            .expect("at least one standard env var present");
+        let expanded = resolve_asi_mods(Path::new(&format!("  %{var_name}%\\Suspect\\mods  ")));
+        assert_eq!(expanded, var_val.join("Suspect").join("mods"));
+        // Undefined %VAR% is left intact without eating subsequent valid %VAR%.
+        let mixed = resolve_asi_mods(Path::new(&format!("prefix%NO_SUCH_TRUEKEYS_VAR_12345%mid%{var_name}%")));
+        assert_eq!(
+            mixed,
+            PathBuf::from(format!("prefix%NO_SUCH_TRUEKEYS_VAR_12345%mid{}", var_val.display()))
+        );
+        // End-to-end inspect + install + uninstall through %VAR% path inside temp dir.
+        if let Some(rel) = mods_dir.strip_prefix(&var_val).ok() {
+            let env_mods = PathBuf::from(format!("  %{var_name}%\\{}  ", rel.display()));
+            let opts = Options { asi_mods: Some(env_mods), ..Default::default() };
+            let mut st = inspect_with_options(&game_dir, &opts).unwrap();
+            assert_eq!(st.asi, Some(Loader::Missing));
+            st.game = Some(game_dir.join("game.exe"));
+            st.loader = Loader::Original;
+            install_checked(&game_dir, &st, &opts, &mut vec![]).unwrap();
+            assert_eq!(fs::read(mods_dir.join(ASI)).unwrap(), payload::asi().unwrap());
+            uninstall_with_options(&game_dir, &opts, &mut vec![]).unwrap();
+            assert!(!mods_dir.join(ASI).exists());
+        }
+
         fs::remove_dir_all(&d).unwrap();
     }
 }

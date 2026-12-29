@@ -617,6 +617,7 @@ macro_rules! zh_format {
     ("{} to {}; Enter to set, arrow up / down to step") => { "范围 {}–{}；回车确认，上下方向键微调" };
     ("{} was on {}: moved, the game takes one key per native action") => { "已移动 {}（原按键 {}）；每个原生动作只能绑定一个按键" };
     ("{}: {label} is on {}") => { "{}：{label} 同时绑定在 {}" };
+    ("mods path {} looks like an .asi file; pick the host's mods folder instead") => { "mods 路径 {} 看起来是一个 .asi 文件，请改选宿主的 mods 文件夹" };
     ("mods path {} is a file, not a folder") => { "mods 路径 {} 是文件而非文件夹" };
     ("parent folder of {} does not exist") => { "{} 的上级目录不存在" };
     ("{ASI} in {} isn't truekeys (another mod?); left alone. Remove or rename it first") => { "{} 中的 {ASI} 不属于 truekeys（可能是其他模组），已保留原样。请先移除或重命名" };
