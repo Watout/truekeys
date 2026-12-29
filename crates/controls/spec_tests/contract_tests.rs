@@ -7,12 +7,16 @@
 //! - `GRT-01`：F24 占用时第 5 章格栅切割备用键自动回退
 //! - `WPN-01` .. `WPN-02`：小刀随身口袋放行与近战槽位排序优先小刀
 //! - `INI-01` .. `INI-06`：用户预设与仓库默认配置一致性契约
+//! - `MAP-01`：世界地图大地图最大缩放判定与滚轮重进室内视图门控
 
 use crate::config::{key_code, Config, Pad, Target, WeaponOp, What};
 use crate::grate;
 use crate::interaction::{filter_short_pickup_holster, pickup_hint_token, Hints, Presses};
 use crate::tap_hold::{uses_short_or_hold, TapHold};
 use crate::weapons::{classify, is_pocket_selectable, Item, Slots, DUAL_USE_KNIFE};
+use crate::worldmap::{
+    at_max_world_zoom, should_enter_interior_after_zoom, should_enter_interior_before_zoom,
+};
 
 const ACTIONS_TSV: &str = include_str!("../../../data/actions.tsv");
 
@@ -2317,4 +2321,68 @@ fn test_ini_06_shipped_default_config_contract() {
         .unwrap()
         .iter()
         .any(|t| matches!(t.what, What::Pad(Pad::LeftStick(_, y)) if y > 0.0)));
+}
+
+// ============================================================================
+// MAP-01: 世界地图大地图最大缩放判定与滚轮重进室内视图门控
+// ============================================================================
+
+#[test]
+fn map_01_at_max_world_zoom_tolerance_and_invalid_inputs() {
+    // 精确等于与超过上限
+    assert!(at_max_world_zoom(4.0, 4.0));
+    assert!(at_max_world_zoom(4.5, 4.0));
+
+    // 大缩放值（> 1.0）按 max_world_zoom * 1e-5 容差判定
+    assert!(at_max_world_zoom(4.0 - 3.5e-5, 4.0));
+    assert!(!at_max_world_zoom(4.0 - 5.0e-5, 4.0));
+
+    // 小缩放值（< 1.0）按 1.0 * 1e-5 容差判定
+    assert!(at_max_world_zoom(0.5 - 0.9e-5, 0.5));
+    assert!(!at_max_world_zoom(0.5 - 2.0e-5, 0.5));
+
+    // 非法或非有限输入一律返回 false
+    assert!(!at_max_world_zoom(0.0, 0.0));
+    assert!(!at_max_world_zoom(-1.0, -1.0));
+    assert!(!at_max_world_zoom(4.0, -4.0));
+    assert!(!at_max_world_zoom(f32::NAN, 4.0));
+    assert!(!at_max_world_zoom(4.0, f32::NAN));
+    assert!(!at_max_world_zoom(f32::INFINITY, 4.0));
+    assert!(!at_max_world_zoom(4.0, f32::INFINITY));
+    assert!(!at_max_world_zoom(f32::NEG_INFINITY, 4.0));
+}
+
+#[test]
+fn map_01_should_enter_interior_before_zoom_gate() {
+    // 大地图 + 达到最大缩放（含容差内）+ 收到新向上滚轮 -> 进入室内
+    assert!(should_enter_interior_before_zoom(false, 4.0, 4.0, true));
+    assert!(should_enter_interior_before_zoom(false, 4.0 - 2.0e-5, 4.0, true));
+
+    // 任一前置条件不满足 -> 不进入
+    assert!(!should_enter_interior_before_zoom(true, 4.0, 4.0, true));
+    assert!(!should_enter_interior_before_zoom(false, 4.0, 4.0, false));
+    assert!(!should_enter_interior_before_zoom(false, 3.5, 4.0, true));
+    assert!(!should_enter_interior_before_zoom(false, f32::NAN, 4.0, true));
+    assert!(!should_enter_interior_before_zoom(false, 4.0, 0.0, true));
+}
+
+#[test]
+fn map_01_should_enter_interior_after_zoom_gate() {
+    // 快速连滚多格顶到最大缩放且剩余 >= 0.5 格 -> 进入室内
+    assert!(should_enter_interior_after_zoom(false, 4.0, 4.0, 0.25, 0.5));
+    assert!(should_enter_interior_after_zoom(false, 4.0 - 2.0e-5, 4.0, 0.5, 1.5));
+
+    // 单格缓动刚抵上限且剩余 < 0.5 格 -> 稳稳停在大地图最大缩放，不误进室内
+    assert!(!should_enter_interior_after_zoom(false, 4.0, 4.0, 0.25, 0.49));
+    assert!(!should_enter_interior_after_zoom(false, 4.0, 4.0, 0.25, 0.0));
+
+    // 已在室内、非正向步进、未达最大缩放或非有限参数 -> 不进入
+    assert!(!should_enter_interior_after_zoom(true, 4.0, 4.0, 0.25, 1.0));
+    assert!(!should_enter_interior_after_zoom(false, 4.0, 4.0, 0.0, 1.0));
+    assert!(!should_enter_interior_after_zoom(false, 4.0, 4.0, -0.25, 1.0));
+    assert!(!should_enter_interior_after_zoom(false, 3.5, 4.0, 0.25, 1.0));
+    assert!(!should_enter_interior_after_zoom(false, 4.0, 4.0, f32::NAN, 1.0));
+    assert!(!should_enter_interior_after_zoom(false, 4.0, 4.0, f32::INFINITY, 1.0));
+    assert!(!should_enter_interior_after_zoom(false, 4.0, 4.0, 0.25, f32::NAN));
+    assert!(!should_enter_interior_after_zoom(false, 4.0, 4.0, 0.25, f32::INFINITY));
 }
