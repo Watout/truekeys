@@ -21,7 +21,7 @@ jobs:
           workspaces: |
             . -> target
             . -> target/standin
-            installer -> installer/target
+            installer -> target
           cache-on-failure: true
       - uses: actions/setup-python@v5
         with:
