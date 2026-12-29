@@ -20,7 +20,7 @@ mod icons;
 #[cfg(test)]
 #[path = "../spec_tests/icon_contract_tests.rs"]
 mod icon_contract_tests;
-#[cfg(all(any(feature = "standin", feature = "pengvin", feature = "asi"), not(test)))]
+#[cfg(any(feature = "standin", feature = "pengvin", feature = "asi", test))]
 mod standin;
 
 use truekeys_host::{fs, hook, hooks, lock, log, win};

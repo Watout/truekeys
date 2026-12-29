@@ -218,7 +218,7 @@ unsafe fn imported_from_dir(base: usize, rva: u32, size: u32, name: &str) -> usi
     0
 }
 
-unsafe fn imported_with_saved(base: usize, saved: (u32, u32), name: &str) -> usize {
+pub unsafe fn imported_with_saved(base: usize, saved: (u32, u32), name: &str) -> usize {
     if saved != (0, 0) {
         let a = imported_from_dir(base, saved.0, saved.1, name);
         if a != 0 {
@@ -300,6 +300,155 @@ pub unsafe fn each_module_path(mut f: impl FnMut(&[u16])) {
     }
 }
 
+/// Zero-allocation iterator over non-zero `DllBase` entries in `PEB->Ldr->InLoadOrderModuleList`
+/// (capped at 512 entries to guard against corrupted circular lists). Does not require [`init`].
+struct PebModules {
+    head: usize,
+    link: usize,
+    guard: usize,
+}
+
+impl PebModules {
+    unsafe fn new() -> Self {
+        let peb: usize;
+        core::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, readonly, preserves_flags));
+        if peb == 0 {
+            return Self { head: 0, link: 0, guard: 512 };
+        }
+        let ldr = rd::<usize>(peb + 0x18);
+        if ldr == 0 {
+            return Self { head: 0, link: 0, guard: 512 };
+        }
+        let head = ldr + 0x10;
+        let link = rd::<usize>(head);
+        Self { head, link, guard: 0 }
+    }
+}
+
+impl Iterator for PebModules {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        while self.link != self.head && self.link != 0 && self.guard < 512 {
+            // SAFETY: `self.link` walks `PEB->Ldr->InLoadOrderModuleList` (`DllBase` at +0x30).
+            let dll_base = unsafe { rd::<usize>(self.link + 0x30) };
+            self.link = unsafe { rd::<usize>(self.link) };
+            self.guard += 1;
+            if dll_base != 0 {
+                return Some(dll_base);
+            }
+        }
+        None
+    }
+}
+
+/// Pure load-order check shared by [`has_earlier_module`] and unit tests: returns `true` if any
+/// non-zero module appearing before `own_base` in `modules` satisfies `pred`. Stops upon reaching
+/// `own_base`; if `own_base` is absent (e.g. manually mapped), checks all non-zero entries.
+pub fn has_earlier_in_order(
+    modules: impl IntoIterator<Item = usize>,
+    own_base: usize,
+    mut pred: impl FnMut(usize) -> bool,
+) -> bool {
+    for dll_base in modules {
+        if dll_base == 0 {
+            continue;
+        }
+        if own_base != 0 && dll_base == own_base {
+            return false;
+        }
+        if pred(dll_base) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Walks `PEB->Ldr->InLoadOrderModuleList` (no heap allocation, no [`init`] dependency) and
+/// returns the first non-zero `DllBase` for which `pred` returns `true` (0 if none).
+pub unsafe fn find_loaded_module(mut pred: impl FnMut(usize) -> bool) -> usize {
+    PebModules::new().find(|&dll_base| pred(dll_base)).unwrap_or(0)
+}
+
+/// Returns `true` if any non-zero module loaded before `own_base` in
+/// `PEB->Ldr->InLoadOrderModuleList` satisfies `pred` (no heap allocation, no [`init`]
+/// dependency). Stops upon reaching `own_base`; if `own_base` is absent from the PEB list, checks
+/// all loaded modules.
+pub unsafe fn has_earlier_module(own_base: usize, pred: impl FnMut(usize) -> bool) -> bool {
+    has_earlier_in_order(PebModules::new(), own_base, pred)
+}
+
+/// Win64 `MEMORY_BASIC_INFORMATION` (48 bytes).
+#[repr(C)]
+struct MemoryBasicInformation {
+    base_address: usize,
+    allocation_base: usize,
+    allocation_protect: u32,
+    _pad1: u32,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    kind: u32,
+    _pad2: u32,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<MemoryBasicInformation>() == 48);
+
+/// Scans user-mode virtual memory via `VirtualQuery` (resolved directly from `kernelbase.dll` /
+/// `kernel32.dll` without requiring [`init`]) for a committed, readable, non-guard image header
+/// allocation satisfying `pred(allocation_base)`. Returns the first matching `allocation_base` or
+/// `0` if none is found.
+pub unsafe fn find_mapped_image(mut pred: impl FnMut(usize) -> bool) -> usize {
+    const USER_ADDR_LIMIT: usize = 0x7FFF_FFFF_0000;
+    const MEM_COMMIT: u32 = 0x1000;
+    const PAGE_GUARD: u32 = 0x100;
+    const PAGE_READABLE_MASK: u32 = 0xEE;
+    const MIN_HEADER_REGION: usize = 0x1000;
+
+    let vq = ["kernelbase.dll", "kernel32.dll"]
+        .iter()
+        .map(|m| module(m))
+        .filter(|&b| b != 0)
+        .map(|b| exported(b, "VirtualQuery"))
+        .find(|&a| a != 0)
+        .unwrap_or(0);
+    if vq == 0 {
+        return 0;
+    }
+    let query: extern "system" fn(usize, *mut MemoryBasicInformation, usize) -> usize =
+        core::mem::transmute(vq);
+    let mbi_size = core::mem::size_of::<MemoryBasicInformation>();
+    let mut addr = 0usize;
+    let mut last_alloc = 0usize;
+    while addr < USER_ADDR_LIMIT {
+        let mut mbi: MemoryBasicInformation = core::mem::zeroed();
+        if query(addr, &mut mbi, mbi_size) == 0 || mbi.region_size == 0 {
+            break;
+        }
+        let alloc = mbi.allocation_base;
+        if alloc != 0
+            && alloc != last_alloc
+            && mbi.base_address == alloc
+            && mbi.state == MEM_COMMIT
+            && (mbi.protect & PAGE_GUARD) == 0
+            && (mbi.protect & PAGE_READABLE_MASK) != 0
+            && mbi.region_size >= MIN_HEADER_REGION
+        {
+            last_alloc = alloc;
+            if pred(alloc) {
+                return alloc;
+            }
+        }
+        let next = mbi.base_address.saturating_add(mbi.region_size);
+        if next <= addr {
+            break;
+        }
+        addr = next;
+    }
+    0
+}
+
 /// The address of export `name` of the module at `base`, following forwarders ("ntdll.RtlX":
 /// Wine's kernel32 / kernelbase forward the heap functions to ntdll); 0 for none.
 pub unsafe fn exported(base: usize, name: &str) -> usize {
@@ -307,8 +456,12 @@ pub unsafe fn exported(base: usize, name: &str) -> usize {
 }
 
 unsafe fn exported_depth(base: usize, name: &[u8], depth: u32) -> usize {
+    let img_size = image_size(base);
+    if img_size == 0 {
+        return 0;
+    }
     let (rva, size) = data_dir(base, 0);
-    if rva == 0 {
+    if rva == 0 || rva.saturating_add(0x28) > img_size {
         return 0;
     }
     let dir = base + rva;
@@ -318,13 +471,27 @@ unsafe fn exported_depth(base: usize, name: &[u8], depth: u32) -> usize {
         rd::<u32>(dir + 0x20) as usize,
         rd::<u32>(dir + 0x24) as usize,
     );
+    if n == 0
+        || funcs == 0
+        || names == 0
+        || ords == 0
+        || names.saturating_add(n.saturating_mul(4)) > img_size
+        || ords.saturating_add(n.saturating_mul(2)) > img_size
+    {
+        return 0;
+    }
     for i in 0..n {
-        if cstr_bytes_eq(base + rd::<u32>(base + names + 4 * i) as usize, name) {
+        let name_rva = rd::<u32>(base + names + 4 * i) as usize;
+        if name_rva.saturating_add(name.len()) < img_size && cstr_bytes_eq(base + name_rva, name) {
             let ord = rd::<u16>(base + ords + 2 * i) as usize;
-            let f = rd::<u32>(base + funcs + 4 * ord) as usize;
+            let func_slot = funcs.saturating_add(ord.saturating_mul(4));
+            if func_slot.saturating_add(4) > img_size {
+                return 0;
+            }
+            let f = rd::<u32>(base + func_slot) as usize;
             // An address inside the export directory is a forwarder string ("dll.function").
-            if f >= rva && f < rva + size {
-                return if depth < 4 { forwarded(base + f, depth) } else { 0 };
+            if f >= rva && f < rva.saturating_add(size) {
+                return if depth < 4 && f < img_size { forwarded(base + f, depth) } else { 0 };
             }
             return base + f;
         }
