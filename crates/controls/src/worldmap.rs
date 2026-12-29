@@ -21,11 +21,16 @@
 //!   grabbed stays under the cursor;
 //! - 0x1423240C0 `(handler, on)`: the cursor shown (handler +0x159); 0x142324060 `(handler)`: the
 //!   cursor set up before its first use;
-//! - 0x1422DA980 `(camera, 0, 1)`: leaves an interior's view (back to the world map); not while the
-//!   manager's `+0x486` holds the map in it;
+//! - 0x1422DA980 `(camera, on, immediate)`: switches an interior's view (`on = 1` enters, `on = 0`
+//!   leaves back to the world map; `immediate = 1` avoids setting `+0x450` so the cursor does not
+//!   stall); leaving is skipped while the manager's `+0x486` holds the map in it;
+//! - 0x1422DB0D0 `(camera)`: whether the camera's centre can enter an interior's view;
+//! - 0x1422DAA10 `(camera, &[f32; 4] aligned, extra)`: whether a ground point is within an
+//!   interior's entry radius (using the camera's interior entry margin `+0x3D4`);
 //! - +0x1C0 the camera's viewport (null: not drawn), +0x238 its heading in degrees, +0x314 its
-//!   zoom, +0x350 / +0x478 an eased move toward a target in progress, +0x3CC an interior's view,
-//!   +0x450 still opening, +0x48B the cursor's snapping (2: free).
+//!   zoom, +0x350 / +0x478 an eased move toward a target in progress, +0x3A0 its max world zoom,
+//!   +0x3CC an interior's view, +0x3D4 its interior entry margin, +0x450 still opening, +0x48B the
+//!   cursor's snapping (2: free).
 
 // Test builds leave the hook out (no game); its pieces are only used there.
 #![cfg_attr(test, allow(dead_code))]
@@ -48,12 +53,16 @@ const CENTRE_CALL: u32 = 0x0232_3392;
 const CURSOR_SHOWN: usize = 0x0232_40C0;
 const CURSOR_SETUP: usize = 0x0232_4060;
 const SCREEN_TO_MAP: usize = 0x022D_A8C0;
-const LEAVE_INTERIOR: usize = 0x022D_A980;
+const SET_INTERIOR: usize = 0x022D_A980;
+const CAN_ENTER_INTERIOR: usize = 0x022D_B0D0;
+const IN_INTERIOR_RADIUS: usize = 0x022D_AA10;
 
 /// The first bytes of each function called, as the supported build has them: checked before the
 /// hook goes in, so another build (or another mod's patch) leaves the map alone.
-const PROLOGUES: [(usize, &[u8]); 10] = [
-    (LEAVE_INTERIOR, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48]),
+const PROLOGUES: [(usize, &[u8]); 12] = [
+    (SET_INTERIOR, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48]),
+    (CAN_ENTER_INTERIOR, &[0x48, 0x83, 0xEC, 0x38, 0xC5, 0xFA, 0x10, 0x91, 0xD4, 0x03, 0x00, 0x00]),
+    (IN_INTERIOR_RADIUS, &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x78, 0xC5, 0xF8, 0x29, 0x7C]),
     (SCREEN_TO_MAP, &[0x56, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x89, 0xCE]),
     (SET_CURSOR, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50, 0xC5]),
     (CURSOR_SHOWN, &[0x48, 0x81, 0xC1, 0x59, 0x01, 0x00, 0x00, 0x45]),
@@ -78,6 +87,8 @@ const SCALE: f32 = 2.5;
 /// Wheel notches still to zoom (+ in, - out; f32 bits): the map update eases them in over a few
 /// frames ([`zoom_step`]) rather than one jump per notch.
 static ZOOM_PENDING: AtomicU32 = AtomicU32::new(0);
+/// A wheel notch in came since the last map update (at max world zoom it can enter an interior).
+static ZOOM_IN: AtomicU32 = AtomicU32::new(0);
 /// A wheel notch out came since the last map update (in an interior's view it backs out).
 static ZOOM_OUT: AtomicU32 = AtomicU32::new(0);
 /// When the map update last eased the zoom (ms; 0: not yet).
@@ -158,12 +169,54 @@ pub fn zoom(notches: f32) {
     if !notches.is_finite() || notches == 0.0 {
         return;
     }
-    if notches < 0.0 {
+    if notches > 0.0 {
+        ZOOM_OUT.store(0, Ordering::Release);
+        ZOOM_IN.store(1, Ordering::Release);
+    } else {
+        ZOOM_IN.store(0, Ordering::Release);
         ZOOM_OUT.store(1, Ordering::Release);
     }
     let _ = ZOOM_PENDING.fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
         Some((f32::from_bits(bits) + notches).clamp(-12.0, 12.0).to_bits())
     });
+}
+
+/// Whether `zoom` has reached the world map's maximum zoom (`max_world_zoom`) within a small
+/// floating-point tolerance.
+pub fn at_max_world_zoom(zoom: f32, max_world_zoom: f32) -> bool {
+    if !zoom.is_finite() || !max_world_zoom.is_finite() || max_world_zoom <= 0.0 {
+        return false;
+    }
+    let eps = max_world_zoom.abs().max(1.0) * 1e-5;
+    zoom >= max_world_zoom || (max_world_zoom - zoom) <= eps
+}
+
+/// Whether a fresh wheel-in input on the world map should enter an interior's view before
+/// calling `ZOOM_ABOUT` (already at max world zoom).
+pub fn should_enter_interior_before_zoom(
+    interior: bool,
+    zoom: f32,
+    max_world_zoom: f32,
+    zooming_in: bool,
+) -> bool {
+    !interior && zooming_in && at_max_world_zoom(zoom, max_world_zoom)
+}
+
+/// Whether a positive zoom step that reached the world map's maximum zoom with substantial
+/// remaining queued notches (`pending_after >= 0.5`) should enter an interior's view.
+pub fn should_enter_interior_after_zoom(
+    interior: bool,
+    zoom: f32,
+    max_world_zoom: f32,
+    step: f32,
+    pending_after: f32,
+) -> bool {
+    !interior
+        && step.is_finite()
+        && step > 0.0
+        && pending_after.is_finite()
+        && pending_after >= 0.5
+        && at_max_world_zoom(zoom, max_world_zoom)
 }
 
 /// The part of `pending` notches to zoom now, `dt_ms` after the last step: an ease-out with
@@ -279,6 +332,7 @@ pub fn clear() {
     PAN_X.store(0, Ordering::Relaxed);
     PAN_Y.store(0, Ordering::Relaxed);
     ZOOM_PENDING.store(0, Ordering::Relaxed);
+    ZOOM_IN.store(0, Ordering::Relaxed);
     ZOOM_OUT.store(0, Ordering::Relaxed);
     ZOOM_AT.store(0, Ordering::Relaxed);
 }
@@ -360,11 +414,14 @@ unsafe extern "system" fn camera_fetched(holder: usize) -> usize {
     let last = ZOOM_AT.swap(now, Ordering::AcqRel);
     let dt = if last == 0 { 16 } else { now.saturating_sub(last).min(100) };
     let mut step = 0.0f32;
+    let mut pending_after = 0.0f32;
     let _ = ZOOM_PENDING.fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
         let pending = f32::from_bits(bits);
         step = zoom_step(pending, dt);
-        Some((pending - step).to_bits())
+        pending_after = pending - step;
+        Some(pending_after.to_bits())
     });
+    let zooming_in = ZOOM_IN.swap(0, Ordering::AcqRel) != 0;
     let backing_out = ZOOM_OUT.swap(0, Ordering::AcqRel) != 0;
     let mut moved = false;
     if DRAG_ON.swap(0, Ordering::AcqRel) != 0 {
@@ -395,27 +452,21 @@ unsafe extern "system" fn camera_fetched(holder: usize) -> usize {
     let handler_ok = handler > 0x10000 && handler & 7 == 0;
     if let (Some(at), true) = (cursor(), handler_ok) {
         // The mouse's cursor: set up and shown, free (not snapping to blips), at the mouse's point.
-        if ((handler + 0x159) as *const u8).read() == 0 {
-            let setup: unsafe extern "system" fn(usize) = core::mem::transmute(base + CURSOR_SETUP);
-            setup(handler);
-        }
-        let shown: unsafe extern "system" fn(usize, u8) = core::mem::transmute(base + CURSOR_SHOWN);
-        shown(handler, 1);
+        ensure_cursor_shown(base, handler);
         ((camera + 0x48B) as *mut u8).write(2);
         let set: unsafe extern "system" fn(usize, *const Vec4) = core::mem::transmute(base + SET_CURSOR);
         set(handler, &at);
     }
     let interior = ((camera + 0x3CC) as *const u8).read() != 0;
-    if backing_out && interior {
+    if backing_out && !zooming_in && interior {
         // Wheel down in an interior's view: back out to the world map, as the pad does.
         let manager = ((base + MANAGER) as *const usize).read_unaligned();
         let held = manager > 0x10000 && manager & 7 == 0 && ((manager + 0x486) as *const u8).read() != 0;
         if !held {
-            let leave: unsafe extern "system" fn(usize, u8, u8) = core::mem::transmute(base + LEAVE_INTERIOR);
-            leave(camera, 0, 1);
+            let set_interior: unsafe extern "system" fn(usize, u8, u8) = core::mem::transmute(base + SET_INTERIOR);
+            set_interior(camera, 0, 1);
             if handler_ok {
-                let shown: unsafe extern "system" fn(usize, u8) = core::mem::transmute(base + CURSOR_SHOWN);
-                shown(handler, 1);
+                ensure_cursor_shown(base, handler);
             }
             moved = true;
         }
@@ -423,13 +474,39 @@ unsafe extern "system" fn camera_fetched(holder: usize) -> usize {
     if interior {
         // The interior's view has its own zoom: nothing queued carries over.
         ZOOM_PENDING.store(0, Ordering::Relaxed);
-    } else if step != 0.0 {
-        stop_easing(camera);
-        let factor = exp(step * NOTCH_LN);
-        let about = cursor().unwrap_or(Vec4([0.5, 0.5, 0.0, 0.0]));
-        let zoom_about: unsafe extern "system" fn(usize, f32, *const Vec4) -> u8 = core::mem::transmute(base + ZOOM_ABOUT);
-        zoom_about(camera, factor, &about);
-        moved = true;
+    } else {
+        let zoom = ((camera + 0x314) as *const f32).read_unaligned();
+        let max_world_zoom = ((camera + 0x3A0) as *const f32).read_unaligned();
+        if should_enter_interior_before_zoom(interior, zoom, max_world_zoom, zooming_in && !backing_out && step >= 0.0)
+            && can_enter_interior_here(base, camera)
+        {
+            stop_easing(camera);
+            let set_interior: unsafe extern "system" fn(usize, u8, u8) = core::mem::transmute(base + SET_INTERIOR);
+            set_interior(camera, 1, 1);
+            ZOOM_PENDING.store(0, Ordering::Relaxed);
+            if handler_ok && cursor().is_some() {
+                ensure_cursor_shown(base, handler);
+            }
+            moved = true;
+        } else if step != 0.0 {
+            stop_easing(camera);
+            let factor = exp(step * NOTCH_LN);
+            let about = cursor().unwrap_or(Vec4([0.5, 0.5, 0.0, 0.0]));
+            let zoom_about: unsafe extern "system" fn(usize, f32, *const Vec4) -> u8 = core::mem::transmute(base + ZOOM_ABOUT);
+            zoom_about(camera, factor, &about);
+            moved = true;
+            let zoom_after = ((camera + 0x314) as *const f32).read_unaligned();
+            if should_enter_interior_after_zoom(interior, zoom_after, max_world_zoom, step, pending_after)
+                && can_enter_interior_here(base, camera)
+            {
+                let set_interior: unsafe extern "system" fn(usize, u8, u8) = core::mem::transmute(base + SET_INTERIOR);
+                set_interior(camera, 1, 1);
+                ZOOM_PENDING.store(0, Ordering::Relaxed);
+                if handler_ok && cursor().is_some() {
+                    ensure_cursor_shown(base, handler);
+                }
+            }
+        }
     }
     if moved {
         ((camera + 0x48B) as *mut u8).write(2);
@@ -447,6 +524,43 @@ unsafe extern "system" fn camera_fetched(holder: usize) -> usize {
         APPLIED.fetch_add(1, Ordering::Relaxed);
     }
     camera
+}
+
+/// Initializes the map's cursor widget if needed (`handler + 0x159 == 0`) and ensures it is shown.
+#[cfg(not(test))]
+unsafe fn ensure_cursor_shown(base: usize, handler: usize) {
+    if ((handler + 0x159) as *const u8).read() == 0 {
+        let setup: unsafe extern "system" fn(usize) = core::mem::transmute(base + CURSOR_SETUP);
+        setup(handler);
+    }
+    let shown: unsafe extern "system" fn(usize, u8) = core::mem::transmute(base + CURSOR_SHOWN);
+    shown(handler, 1);
+}
+
+/// Whether an interior's view can be entered at the camera's centre or under the mouse's cursor.
+#[cfg(not(test))]
+unsafe fn can_enter_interior_here(base: usize, camera: usize) -> bool {
+    let can_enter: unsafe extern "system" fn(usize) -> u8 = core::mem::transmute(base + CAN_ENTER_INTERIOR);
+    if can_enter(camera) != 0 {
+        return true;
+    }
+    if let Some(at) = cursor() {
+        let viewport = ((camera + 0x1C0) as *const usize).read_unaligned();
+        let plane = ((camera + 0x308) as *const f32).read_unaligned();
+        if viewport >= 0x10000 && plane.is_finite() {
+            let to_map: unsafe extern "system" fn(usize, *const Vec4, f32, *mut Vec4) -> u8 =
+                core::mem::transmute(base + SCREEN_TO_MAP);
+            let mut pt = Vec4([f32::NAN; 4]);
+            if to_map(viewport, &at, plane, &mut pt) != 0 && pt.0[0].is_finite() && pt.0[1].is_finite() {
+                let extra = ((camera + 0x3D4) as *const f32).read_unaligned();
+                let extra = if extra.is_finite() { extra } else { 0.0 };
+                let in_radius: unsafe extern "system" fn(usize, *const Vec4, f32) -> u8 =
+                    core::mem::transmute(base + IN_INTERIOR_RADIUS);
+                return in_radius(camera, &pt, extra) != 0;
+            }
+        }
+    }
+    false
 }
 
 /// How far the target moves so the map point under `from` ends up under `to`: (map point under
@@ -518,9 +632,12 @@ mod tests {
         assert_eq!(held, [87, 65, 1]);
     }
 
-    // The only test that touches the cursor's statics (tests run in parallel).
+    // Tests run in parallel; serialize the tests that touch module-level statics via `clear()`.
+    static STATICS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn picking_a_place_gives_the_map_its_centred_cursor_back() {
+        let _guard = STATICS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let on = || super::cursor().map(|c| (c.0[0], c.0[1]));
         super::reset_cursor();
         assert!(on().is_none(), "centred until the mouse moves");
@@ -614,5 +731,29 @@ mod tests {
     fn heading_turns_the_move() {
         let (x, y) = world_delta(10.0, 0.0, 90.0, 1.0, 1.0);
         assert!(x.abs() < 1e-3 && (y - 10.0).abs() < 1e-3, "{x} {y}");
+    }
+
+    #[test]
+    fn zoom_direction_flags_are_mutually_exclusive() {
+        let _guard = STATICS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::clear();
+
+        super::zoom(1.0);
+        super::zoom(-2.0);
+        assert_eq!(super::ZOOM_IN.load(super::Ordering::Acquire), 0);
+        assert_eq!(super::ZOOM_OUT.load(super::Ordering::Acquire), 1);
+        assert_eq!(f32::from_bits(super::ZOOM_PENDING.load(super::Ordering::Acquire)), -1.0);
+
+        super::clear();
+        super::zoom(-1.0);
+        super::zoom(2.0);
+        assert_eq!(super::ZOOM_IN.load(super::Ordering::Acquire), 1);
+        assert_eq!(super::ZOOM_OUT.load(super::Ordering::Acquire), 0);
+        assert_eq!(f32::from_bits(super::ZOOM_PENDING.load(super::Ordering::Acquire)), 1.0);
+
+        super::clear();
+        assert_eq!(super::ZOOM_IN.load(super::Ordering::Acquire), 0);
+        assert_eq!(super::ZOOM_OUT.load(super::Ordering::Acquire), 0);
+        assert_eq!(f32::from_bits(super::ZOOM_PENDING.load(super::Ordering::Acquire)), 0.0);
     }
 }
