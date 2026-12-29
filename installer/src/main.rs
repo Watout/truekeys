@@ -31,16 +31,16 @@ mod pengvin;
 mod ui;
 mod vodka;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
 
 fn main() -> eframe::Result<()> {
     // `truekeys --install <dir>` / `--uninstall <dir>` / `--status <dir>`: the same
-    // without a window (scripts, a terminal). --install takes --pengvin / --no-pengvin and --vodka /
-    // --no-vodka after the folder; without them, those parts stay as the folder has them (a new
-    // install: not set up).
+    // without a window (scripts, a terminal). All three accept `--asi-mods <mods folder>` for
+    // native hosts; --install also takes --pengvin / --no-pengvin and --vodka / --no-vodka after
+    // the folder; without them, those parts stay as the folder has them (a new install: not set up).
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `--fonts` (Windows): which system fonts the window would use (it carries none of its own).
     #[cfg(windows)]
@@ -57,17 +57,41 @@ fn main() -> eframe::Result<()> {
         let dir = Path::new(dir);
         let mut log = Vec::new();
         let config = pengvin::config();
-        let usage = "--install, --uninstall or --status, then the game folder; after --install's: --pengvin or --no-pengvin, --vodka or --no-vodka";
-        let result = match (flag.as_str(), rest) {
-            ("--install", options) => install_options(options).and_then(|(pengvin, vodka)| {
+        let usage = "--install, --uninstall or --status, then the game folder; optional: --asi-mods <mods folder>; after --install's: --pengvin or --no-pengvin, --vodka or --no-vodka";
+        let result = match flag.as_str() {
+            "--install" => install_options(rest).and_then(|(pengvin, vodka, asi_mods)| {
                 if cfg!(windows) && pengvin == Some(true) {
                     return Err("PengVIn is a Linux host: use the Linux installer".into());
                 }
-                core::install(dir, pengvin, vodka, config.as_deref(), &mut log)
+                if pengvin == Some(true) && asi_mods.is_some() {
+                    return Err("--pengvin cannot be combined with --asi-mods".into());
+                }
+                let options = core::Options {
+                    pengvin,
+                    vodka,
+                    pengvin_config: config,
+                    asi_mods,
+                };
+                core::install_with_options(dir, &options, &mut log)
             }),
-            ("--uninstall", []) => core::uninstall(dir, config.as_deref(), &mut log),
-            ("--status", []) => core::inspect(dir).map(|s| log.push(ui::install::describe(&s).0)).map_err(|e| e.to_string()),
-            (_, rest) => Err(format!("unknown option {} ({usage})", rest.first().map_or(flag.as_str(), String::as_str))),
+            "--uninstall" => asi_mods_option(rest, usage).and_then(|asi_mods| {
+                let options = core::Options {
+                    pengvin_config: config,
+                    asi_mods,
+                    ..Default::default()
+                };
+                core::uninstall_with_options(dir, &options, &mut log)
+            }),
+            "--status" => asi_mods_option(rest, usage).and_then(|asi_mods| {
+                let options = core::Options {
+                    asi_mods,
+                    ..Default::default()
+                };
+                core::inspect_with_options(dir, &options)
+                    .map(|s| log.push(ui::install::describe(&s).0))
+                    .map_err(|e| e.to_string())
+            }),
+            _ => Err(format!("unknown option {} ({usage})", rest.first().map_or(flag.as_str(), String::as_str))),
         };
         for line in &log {
             println!("{line}");
@@ -126,17 +150,103 @@ fn attach_console() {
 #[cfg(not(windows))]
 fn attach_console() {}
 
-/// --install's options: (PengVIn, VODKA), each `None` when not given.
-fn install_options(options: &[String]) -> Result<(Option<bool>, Option<bool>), String> {
-    let (mut pengvin, mut vodka) = (None, None);
-    for o in options {
-        match o.as_str() {
+/// --install's options: (PengVIn, VODKA, ASI mods folder), each `None` when not given.
+fn install_options(options: &[String]) -> Result<(Option<bool>, Option<bool>, Option<PathBuf>), String> {
+    let (mut pengvin, mut vodka, mut asi_mods) = (None, None, None);
+    let mut i = 0;
+    while i < options.len() {
+        let o = options[i].as_str();
+        match o {
             "--pengvin" => pengvin = Some(true),
             "--no-pengvin" => pengvin = Some(false),
             "--vodka" => vodka = Some(true),
             "--no-vodka" => vodka = Some(false),
-            _ => return Err(format!("unknown option {o} (after --install's folder: --pengvin or --no-pengvin, --vodka or --no-vodka)")),
+            "--asi-mods" => {
+                let Some(val) = options.get(i + 1) else {
+                    return Err("--asi-mods requires a mods folder path".into());
+                };
+                asi_mods = Some(PathBuf::from(val));
+                i += 1;
+            }
+            _ if o.starts_with("--asi-mods=") => {
+                let val = &o["--asi-mods=".len()..];
+                if val.is_empty() {
+                    return Err("--asi-mods requires a mods folder path".into());
+                }
+                asi_mods = Some(PathBuf::from(val));
+            }
+            _ => return Err(format!("unknown option {o} (after --install's folder: --asi-mods <mods folder>, --pengvin or --no-pengvin, --vodka or --no-vodka)")),
         }
+        i += 1;
     }
-    Ok((pengvin, vodka))
+    Ok((pengvin, vodka, asi_mods))
+}
+
+/// Optional `--asi-mods <mods folder>` for `--uninstall` and `--status`.
+fn asi_mods_option(options: &[String], usage: &str) -> Result<Option<PathBuf>, String> {
+    let mut asi_mods = None;
+    let mut i = 0;
+    while i < options.len() {
+        let o = options[i].as_str();
+        match o {
+            "--asi-mods" => {
+                let Some(val) = options.get(i + 1) else {
+                    return Err("--asi-mods requires a mods folder path".into());
+                };
+                asi_mods = Some(PathBuf::from(val));
+                i += 1;
+            }
+            _ if o.starts_with("--asi-mods=") => {
+                let val = &o["--asi-mods=".len()..];
+                if val.is_empty() {
+                    return Err("--asi-mods requires a mods folder path".into());
+                }
+                asi_mods = Some(PathBuf::from(val));
+            }
+            _ => return Err(format!("unknown option {o} ({usage})")),
+        }
+        i += 1;
+    }
+    Ok(asi_mods)
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn s(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_string()).collect()
+    }
+
+    #[test]
+    fn install_options_support_classic_and_asi_mods() {
+        assert_eq!(install_options(&s(&[])).unwrap(), (None, None, None));
+        assert_eq!(install_options(&s(&["--vodka", "--no-pengvin"])).unwrap(), (Some(false), Some(true), None));
+        assert_eq!(
+            install_options(&s(&["--asi-mods", r"C:\LMB\mods", "--vodka"])).unwrap(),
+            (None, Some(true), Some(PathBuf::from(r"C:\LMB\mods")))
+        );
+        assert_eq!(
+            install_options(&s(&[r"--asi-mods=C:\Suspect\mods"])).unwrap(),
+            (None, None, Some(PathBuf::from(r"C:\Suspect\mods")))
+        );
+        assert!(install_options(&s(&["--asi-mods"])).is_err());
+        assert!(install_options(&s(&["--asi-mods="])).is_err());
+        assert!(install_options(&s(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn status_and_uninstall_options_support_optional_asi_mods() {
+        assert_eq!(asi_mods_option(&s(&[]), "usage").unwrap(), None);
+        assert_eq!(
+            asi_mods_option(&s(&["--asi-mods", r"C:\VODKA\mods"]), "usage").unwrap(),
+            Some(PathBuf::from(r"C:\VODKA\mods"))
+        );
+        assert_eq!(
+            asi_mods_option(&s(&[r"--asi-mods=C:\VODKA\mods"]), "usage").unwrap(),
+            Some(PathBuf::from(r"C:\VODKA\mods"))
+        );
+        assert!(asi_mods_option(&s(&["--asi-mods"]), "usage").is_err());
+        assert!(asi_mods_option(&s(&["--vodka"]), "usage").is_err());
+    }
 }

@@ -16,6 +16,43 @@ pub fn describe(s: &Status) -> (String, bool) {
         return (tr("No supported game exe in this folder. Pick the folder that has the game's .exe.").into(), false);
     };
     let game = core::file_name(game);
+    if let Some(asi) = &s.asi {
+        let vodka = if s.vodka { tr(" It is set up for VODKA too.") } else { "" };
+        return match asi {
+            Loader::Unknown | Loader::Original => (
+                tr_format!("{} in the mods folder isn't truekeys (another mod?). Remove or rename it first.", core::ASI),
+                false,
+            ),
+            Loader::Missing | Loader::Truekeys { .. } if s.standin_installed() && !s.original_kept => (
+                tr_format!("The game's {} is missing (not found as {}): restore the game's files first.", core::LOADER, core::LOADER_ORIGINAL),
+                false,
+            ),
+            Loader::Truekeys { .. } if s.up_to_date() => (
+                tr_format!("truekeys.asi is installed and up to date ({game}).{vodka}", game = game, vodka = vodka),
+                true,
+            ),
+            Loader::Truekeys { current: true } if s.standin_installed() || s.original_kept => (
+                tr_format!("Update truekeys to restore the game's {} for native hosts ({game}).{vodka}", core::LOADER, game = game, vodka = vodka),
+                true,
+            ),
+            Loader::Truekeys { current: true } if !s.icons_current => (
+                tr_format!("Update truekeys to restore the matching key icons ({game}).{pengvin}", game = game, pengvin = vodka),
+                true,
+            ),
+            Loader::Truekeys { .. } => (
+                tr_format!("An older truekeys.asi is installed ({game}). Update to this version.{vodka}", game = game, vodka = vodka),
+                true,
+            ),
+            Loader::Missing if s.standin_installed() || s.original_kept => (
+                tr_format!("Supported game found ({game}). Ready to switch to truekeys.asi (will restore {}).", core::LOADER, game = game),
+                true,
+            ),
+            Loader::Missing => (
+                tr_format!("Supported game found ({game}). Ready to install truekeys.asi.", game = game),
+                true,
+            ),
+        };
+    }
     let pengvin = match (s.pengvin(), s.vodka) {
         (true, true) => tr(" It is set up for PengVIn and VODKA too."),
         (true, false) => tr(" It is set up for PengVIn too."),
@@ -33,15 +70,44 @@ pub fn describe(s: &Status) -> (String, bool) {
     }
 }
 
+/// Like [`describe`], but when Native host (`truekeys.asi`) mode is toggled on while `s.asi` is
+/// still `None` (empty or invalid `mods` path), never falls back to classic stand-in status text.
+pub fn describe_for_mode(s: &Status, asi_enabled: bool) -> (String, bool) {
+    if !asi_enabled || s.asi.is_some() {
+        return describe(s);
+    }
+    let Some(game) = &s.game else {
+        return (tr("No supported game exe in this folder. Pick the folder that has the game's .exe.").into(), false);
+    };
+    let game = core::file_name(game);
+    if s.standin_installed() && !s.original_kept {
+        (
+            tr_format!("The game's {} is missing (not found as {}): restore the game's files first.", core::LOADER, core::LOADER_ORIGINAL),
+            false,
+        )
+    } else if s.standin_installed() || s.original_kept {
+        (
+            tr_format!("Supported game found ({game}). Ready to switch to truekeys.asi (will restore {}).", core::LOADER, game = game),
+            true,
+        )
+    } else {
+        (
+            tr_format!("Supported game found ({game}). Ready to install truekeys.asi.", game = game),
+            true,
+        )
+    }
+}
+
 enum Job {
     Inspect,
     Install,
     Uninstall,
 }
 
-/// A finished job: the folder's status after it, and its log.
+/// A finished job: the folder's status after it, any separate ASI mods path error, and its log.
 struct Done {
     status: Result<Status, String>,
+    asi_error: Option<String>,
     log: Vec<String>,
     error: Option<String>,
 }
@@ -53,6 +119,12 @@ pub struct InstallTab {
     pengvin: Option<bool>,
     /// The same for VODKA (shown everywhere).
     vodka: Option<bool>,
+    /// Install `truekeys.asi` into a native host's `mods` folder instead of the stand-in DLL.
+    asi_enabled: bool,
+    asi_mods: String,
+    /// Last trimmed `asi_mods` value passed to a background inspection.
+    inspected_asi_mods: String,
+    asi_error: Option<String>,
     status: Option<Result<Status, String>>,
     log: Vec<String>,
     busy: Option<mpsc::Receiver<Done>>,
@@ -61,7 +133,19 @@ pub struct InstallTab {
 
 impl InstallTab {
     pub fn new() -> Self {
-        InstallTab { folder: String::new(), pengvin: None, vodka: None, status: None, log: Vec::new(), busy: None, started: false }
+        InstallTab {
+            folder: String::new(),
+            pengvin: None,
+            vodka: None,
+            asi_enabled: false,
+            asi_mods: String::new(),
+            inspected_asi_mods: String::new(),
+            asi_error: None,
+            status: None,
+            log: Vec::new(),
+            busy: None,
+            started: false,
+        }
     }
 
     fn run(&mut self, job: Job, ctx: &egui::Context) {
@@ -70,19 +154,40 @@ impl InstallTab {
         let ctx = ctx.clone();
         let on_pengvin = self.pengvin;
         let on_vodka = self.vodka;
+        let asi_trimmed = self.asi_mods.trim().to_string();
+        self.inspected_asi_mods = asi_trimmed.clone();
+        let asi_mods = self.asi_enabled
+            .then_some(asi_trimmed)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from);
         let language = crate::i18n::current();
         std::thread::spawn(move || {
             crate::i18n::set(language);
             let mut log = Vec::new();
-            let config = pengvin::config();
-            let config = config.as_deref();
+            let options = core::Options {
+                pengvin: on_pengvin,
+                vodka: on_vodka,
+                pengvin_config: pengvin::config(),
+                asi_mods: asi_mods.clone(),
+            };
             let error = match job {
                 Job::Inspect => None,
-                Job::Install => core::install(&dir, on_pengvin, on_vodka, config, &mut log).err(),
-                Job::Uninstall => core::uninstall(&dir, config, &mut log).err(),
+                Job::Install => core::install_with_options(&dir, &options, &mut log).err(),
+                Job::Uninstall => core::uninstall_with_options(&dir, &options, &mut log).err(),
             };
-            let status = core::inspect(&dir).map_err(|e| tr_format!("Can't read {}: {e}", dir.display(), e = e));
-            let _ = tx.send(Done { status, log, error });
+            let mut asi_error = None;
+            let status = core::inspect(&dir)
+                .map_err(|e| tr_format!("Can't read {}: {e}", dir.display(), e = e))
+                .map(|mut st| {
+                    if let Some(mods_dir) = asi_mods.as_deref() {
+                        match core::inspect_asi_slot(mods_dir) {
+                            Ok(slot) => st.asi = Some(slot),
+                            Err(e) => asi_error = Some(e.to_string()),
+                        }
+                    }
+                    st
+                });
+            let _ = tx.send(Done { status, asi_error, log, error });
             ctx.request_repaint();
         });
         self.busy = Some(rx);
@@ -93,6 +198,9 @@ impl InstallTab {
         if !self.started {
             self.started = true;
             self.folder = shared.settings.game_folder.clone();
+            self.asi_enabled = shared.settings.asi_mode;
+            self.asi_mods = shared.settings.asi_mods.clone();
+            self.inspected_asi_mods = self.asi_mods.trim().to_string();
             if !self.folder.trim().is_empty() {
                 self.run(Job::Inspect, &ctx);
             }
@@ -111,6 +219,7 @@ impl InstallTab {
                         // The inspection may have started before the last edit or Save.
                         self.started = false;
                         self.status = None;
+                        self.asi_error = None;
                         shared.toast(tr("Finish saving or undo your changes in Bindings before switching folders."), false);
                         ui.ctx().request_repaint();
                         return;
@@ -122,6 +231,7 @@ impl InstallTab {
                     }
                 }
                 self.status = Some(done.status);
+                self.asi_error = done.asi_error;
                 if !done.log.is_empty() || done.error.is_some() {
                     self.log = done.log;
                     if let Some(e) = done.error {
@@ -166,7 +276,7 @@ impl InstallTab {
                 } else if let Some(s) = status {
                     match s {
                         Ok(s) => {
-                            let (text, good) = describe(s);
+                            let (text, good) = describe_for_mode(s, self.asi_enabled);
                             status_line(ui, &text, if good { theme::GOOD } else { theme::WARN });
                             if !s.patched_copies.is_empty() {
                                 status_line(ui, tr("An older truekeys (a patched copy of the game) is here; it isn't needed any more. Uninstall removes it."), theme::WARN);
@@ -179,20 +289,32 @@ impl InstallTab {
             ui.add_space(12.0);
 
             let st = self.status.as_ref().and_then(|s| s.as_ref().ok());
-            let can_install = st.is_some_and(|s| s.game.is_some() && describe(s).1);
+            let asi_ready = !self.asi_enabled
+                || (!self.asi_mods.trim().is_empty()
+                    && self.asi_error.is_none()
+                    && st.is_some_and(|s| s.asi.is_some()));
+            let can_install = asi_ready && st.is_some_and(|s| s.game.is_some() && describe_for_mode(s, self.asi_enabled).1);
             let installed = st.is_some_and(Status::anything);
-            let label = match st {
-                Some(s) if s.up_to_date() => tr("Reinstall"),
-                Some(s) if s.installed() => tr("Update"),
-                _ => tr("Install"),
+            #[cfg(not(windows))]
+            let st_pengvin = st.is_some_and(Status::pengvin);
+            let st_vodka = st.is_some_and(|s| s.vodka);
+            let label = if self.asi_enabled && st.and_then(|s| s.asi.as_ref()).is_none() {
+                tr("Install")
+            } else {
+                match st {
+                    Some(s) if s.up_to_date() => tr("Reinstall"),
+                    Some(s) if s.installed() => tr("Update"),
+                    _ => tr("Install"),
+                }
             };
 
+            let mut reinspect = false;
             theme::card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 theme::title(ui, tr("Your host"), Some(tr("Only if it applies to you: other hosts need nothing.")));
                 #[cfg(not(windows))]
                 {
-                    let mut on = self.pengvin.unwrap_or(st.is_some_and(|s| s.pengvin()));
+                    let mut on = self.pengvin.unwrap_or(st_pengvin);
                     theme::row(ui, tr("I use PengVIn (native Linux)"), Some(tr("Adds a second file and switches PengVIn's own keyboard and mouse mode off in its config.toml.")), |ui| {
                         ui.add_enabled_ui(!busy, |ui| {
                             if theme::toggle(ui, &mut on).changed() {
@@ -202,7 +324,7 @@ impl InstallTab {
                     });
                     theme::divider(ui);
                 }
-                let mut on = self.vodka.unwrap_or(st.is_some_and(|s| s.vodka));
+                let mut on = self.vodka.unwrap_or(st_vodka);
                 theme::row(ui, tr("I use VODKA"), Some(tr("Switches VODKA's own keyboard and mouse mode off, so truekeys' keys are the only ones.")), |ui| {
                     ui.add_enabled_ui(!busy, |ui| {
                         if theme::toggle(ui, &mut on).changed() {
@@ -210,7 +332,78 @@ impl InstallTab {
                         }
                     });
                 });
+                theme::divider(ui);
+                let mut asi_on = self.asi_enabled;
+                theme::row(
+                    ui,
+                    tr("Native host (truekeys.asi)"),
+                    Some(tr("Installs truekeys.asi into your host's mods folder and keeps the game's FidelityFX loader untouched.")),
+                    |ui| {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if theme::toggle(ui, &mut asi_on).changed() {
+                                self.asi_enabled = asi_on;
+                                if !asi_on {
+                                    self.asi_error = None;
+                                }
+                                shared.settings.asi_mode = asi_on;
+                                shared.save_settings();
+                                reinspect = true;
+                            }
+                        });
+                    },
+                );
+                if self.asi_enabled {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let w = ui.available_width() - 100.0;
+                        let edit = ui.add_enabled(
+                            !busy,
+                            egui::TextEdit::singleline(&mut self.asi_mods)
+                                .hint_text(tr("Host mods folder (e.g. <host>\\mods)"))
+                                .desired_width(w)
+                                .margin(egui::vec2(8.0, 6.0)),
+                        );
+                        if edit.lost_focus() {
+                            let trimmed = self.asi_mods.trim().to_string();
+                            if shared.settings.asi_mods != trimmed {
+                                shared.settings.asi_mods = trimmed.clone();
+                                shared.save_settings();
+                            }
+                            if trimmed != self.inspected_asi_mods {
+                                if trimmed.is_empty() {
+                                    self.asi_error = None;
+                                }
+                                reinspect = true;
+                            }
+                        }
+                        if ui.add_enabled(!busy, egui::Button::new(tr("Browse…")).min_size(egui::vec2(92.0, 30.0))).clicked() {
+                            if let Some(p) = rfd::FileDialog::new().set_title(tr("The host's mods folder")).pick_folder() {
+                                self.asi_mods = p.display().to_string();
+                                shared.settings.asi_mods = self.asi_mods.clone();
+                                shared.save_settings();
+                                self.log.clear();
+                                reinspect = true;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(tr("LMB v0.9.x: <lmb>\\mods  •  VODKA Continued 1.1.4+: <vodka>\\mods  •  Suspect Native: %LOCALAPPDATA%\\Suspect\\mods"))
+                            .color(theme::FAINT)
+                            .size(12.0),
+                    );
+                    if self.asi_mods.trim().is_empty() {
+                        ui.add_space(4.0);
+                        status_line(ui, tr("Choose the host's mods folder to install truekeys.asi."), theme::WARN);
+                    } else if let Some(err) = &self.asi_error {
+                        ui.add_space(4.0);
+                        status_line(ui, err, theme::BAD);
+                    }
+                }
             });
+            if reinspect && !self.folder.trim().is_empty() {
+                self.run(Job::Inspect, &ctx);
+            }
             ui.add_space(16.0);
 
             ui.horizontal(|ui| {
@@ -278,7 +471,7 @@ fn selecting_a_different_game_does_not_edit_the_previous_games_preset() {
         let mut status = core::inspect(dir).unwrap();
         if supported { status.game = Some(dir.join("game.exe")); }
         let (tx, rx) = mpsc::channel();
-        tx.send(Done { status: Ok(status), log: vec![], error: None }).unwrap();
+        tx.send(Done { status: Ok(status), asi_error: None, log: vec![], error: None }).unwrap();
         install.folder = dir.display().to_string();
         install.busy = Some(rx);
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -309,4 +502,49 @@ fn selecting_a_different_game_does_not_edit_the_previous_games_preset() {
     assert_eq!(s.profiles.text(&id).as_deref(), Some(mine));
     assert!(data::Settings::load(&root).active_profile.is_empty());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn describe_guards_missing_loader_backup_and_unconfigured_asi_mode() {
+    let base = Status {
+        game: Some(PathBuf::from("game.exe")),
+        loader: Loader::Truekeys { current: true },
+        icons_current: true,
+        original_kept: false,
+        asi: None,
+        runtime: Loader::Missing,
+        runtime_kept: false,
+        patched_copies: vec![],
+        vodka: false,
+        files: vec![],
+    };
+
+    // ASI already exists (current or stale) while classic stand-in lacks _original backup: red error.
+    for asi in [Loader::Truekeys { current: true }, Loader::Truekeys { current: false }, Loader::Missing] {
+        let mut s = base.clone();
+        s.asi = Some(asi);
+        let (msg, good) = describe(&s);
+        assert!(!good && msg.contains(core::LOADER) && msg.contains(core::LOADER_ORIGINAL), "{msg}");
+    }
+
+    // Third-party truekeys.asi still reports conflict first even without original backup.
+    let mut conflict = base.clone();
+    conflict.asi = Some(Loader::Unknown);
+    let (msg, good) = describe(&conflict);
+    assert!(!good && msg.contains(core::ASI), "{msg}");
+
+    // ASI mode toggled on while asi_mods is empty/invalid (s.asi == None): never report classic "up to date".
+    let (msg, good) = describe_for_mode(&base, true);
+    assert!(!good && msg.contains(core::LOADER) && msg.contains(core::LOADER_ORIGINAL), "{msg}");
+
+    let mut switchable = base.clone();
+    switchable.original_kept = true;
+    let (msg, good) = describe_for_mode(&switchable, true);
+    assert!(good && msg.contains("truekeys.asi") && msg.contains(core::LOADER), "{msg}");
+
+    let mut fresh = base;
+    fresh.loader = Loader::Original;
+    let (msg, good) = describe_for_mode(&fresh, true);
+    assert!(good && msg.contains("truekeys.asi"), "{msg}");
 }

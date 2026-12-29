@@ -37,8 +37,20 @@ pub const RUNTIME_ORIGINAL: &str = "vcruntime140_1_original.dll";
 pub const RUNTIME_SHA256: &str = "0dbd6859f825ab8acab1fa25b6bd1a091d35ca2dbe3185c1187192f2d2ac8154";
 pub const LIBRARY: &str = "input_icons_truekeys.gfx";
 pub const INI: &str = "truekeys.ini";
+pub const ASI: &str = "truekeys.asi";
 /// Something only the truekeys runtime has (its DLL entry's export name).
 const MARK: &[u8] = b"truekeys_dll_main";
+
+/// Options for inspecting, installing or uninstalling truekeys.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    pub pengvin: Option<bool>,
+    pub vodka: Option<bool>,
+    pub pengvin_config: Option<PathBuf>,
+    /// Native host `mods` folder (writes `<asi_mods>/truekeys.asi` and leaves the game's
+    /// FidelityFX loader untouched).
+    pub asi_mods: Option<PathBuf>,
+}
 
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     hash::file(path)
@@ -67,6 +79,8 @@ pub struct Status {
     pub icons_current: bool,
     /// The game's own DLL kept under its other name.
     pub original_kept: bool,
+    /// Native host ASI slot (`<asi_mods>/truekeys.asi`), when inspected with `Options::asi_mods`.
+    pub asi: Option<Loader>,
     /// PengVIn's slot, and the game's own DLL of it kept under its other name.
     pub runtime: Loader,
     pub runtime_kept: bool,
@@ -79,11 +93,25 @@ pub struct Status {
 }
 
 impl Status {
-    pub fn installed(&self) -> bool {
+    /// True when the classic FidelityFX stand-in DLL is in the game folder.
+    pub fn standin_installed(&self) -> bool {
         matches!(self.loader, Loader::Truekeys { .. })
     }
 
+    pub fn installed(&self) -> bool {
+        if let Some(asi) = &self.asi {
+            return matches!(asi, Loader::Truekeys { .. });
+        }
+        self.standin_installed()
+    }
+
     pub fn up_to_date(&self) -> bool {
+        if let Some(asi) = &self.asi {
+            return *asi == Loader::Truekeys { current: true }
+                && self.icons_current
+                && !self.standin_installed()
+                && !self.original_kept;
+        }
         // The Windows installer has no PengVIn DLL to compare or update.
         self.loader == Loader::Truekeys { current: true } && self.icons_current
             && (cfg!(windows) || !matches!(self.runtime, Loader::Truekeys { current: false }))
@@ -96,7 +124,8 @@ impl Status {
 
     /// Anything of truekeys' here for Uninstall to take away or put back.
     pub fn anything(&self) -> bool {
-        self.installed()
+        self.standin_installed()
+            || matches!(self.asi, Some(Loader::Truekeys { .. }))
             || self.pengvin()
             || (self.loader == Loader::Missing && self.original_kept)
             || (self.runtime == Loader::Missing && self.runtime_kept)
@@ -151,6 +180,96 @@ fn loader_kind(path: &Path, original: &str, len: usize, sha256: &str) -> std::io
 
 fn fidelityfx_slot(dir: &Path) -> std::io::Result<Loader> {
     loader_kind(&dir.join(LOADER), LOADER_SHA256, payload::STANDIN_LEN, payload::STANDIN_SHA256)
+}
+
+fn asi_slot(mods_dir: &Path) -> std::io::Result<Loader> {
+    let path = mods_dir.join(ASI);
+    if path.symlink_metadata().is_ok() && !path.is_file() {
+        return Ok(Loader::Unknown);
+    }
+    loader_kind(&path, "", payload::ASI_LEN, payload::ASI_SHA256)
+}
+
+/// Trims surrounding whitespace and expands `%VAR%` environment-variable references when defined.
+pub fn resolve_asi_mods(raw: &Path) -> PathBuf {
+    let Some(s) = raw.to_str() else {
+        return raw.to_path_buf();
+    };
+    let mut rest = s.trim();
+    let mut out = std::ffi::OsString::with_capacity(rest.len());
+    while let Some(start) = rest.find('%') {
+        out.push(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(rel_end) = after.find('%') else {
+            out.push(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let var_name = &after[..rel_end];
+        if !var_name.is_empty() {
+            if let Some(val) = std::env::var_os(var_name) {
+                out.push(val);
+                rest = &after[rel_end + 1..];
+                continue;
+            }
+        }
+        out.push("%");
+        rest = after;
+    }
+    out.push(rest);
+    PathBuf::from(out)
+}
+
+fn check_asi_mods_name(mods_dir: &Path) -> std::io::Result<()> {
+    if mods_dir.as_os_str().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            tr("mods folder path is empty"),
+        ));
+    }
+    if mods_dir.extension().is_some_and(|e| e.eq_ignore_ascii_case("asi")) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            tr_format!("mods path {} looks like an .asi file; pick the host's mods folder instead", mods_dir.display()),
+        ));
+    }
+    if mods_dir.exists() && !mods_dir.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            tr_format!("mods path {} is a file, not a folder", mods_dir.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_asi_mods(mods_dir: &Path) -> std::io::Result<()> {
+    check_asi_mods_name(mods_dir)?;
+    if mods_dir.is_dir() {
+        return Ok(());
+    }
+    let parent_ok = match mods_dir.parent() {
+        Some(p) if p.as_os_str().is_empty() => Path::new(".").is_dir(),
+        Some(p) => p.is_dir(),
+        None => false,
+    };
+    if !parent_ok {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            tr_format!("parent folder of {} does not exist", mods_dir.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates and inspects a native host `mods` folder (`<mods>/truekeys.asi`).
+pub fn inspect_asi_slot(raw_mods_dir: &Path) -> std::io::Result<Loader> {
+    let mods_dir = resolve_asi_mods(raw_mods_dir);
+    validate_asi_mods(&mods_dir)?;
+    if mods_dir.is_dir() {
+        asi_slot(&mods_dir)
+    } else {
+        Ok(Loader::Missing)
+    }
 }
 
 fn runtime_slot(dir: &Path) -> std::io::Result<Loader> {
@@ -238,13 +357,14 @@ pub fn inspect(dir: &Path) -> std::io::Result<Status> {
         }
     }
     let loader = fidelityfx_slot(dir)?;
-    let icons_current = loader == Loader::Truekeys { current: true } && current_icons(&dir.join(LIBRARY));
+    let icons_current = current_icons(&dir.join(LIBRARY));
     Ok(Status {
         game,
         loader,
         icons_current,
         original_kept: dir.join(LOADER_ORIGINAL).is_file()
             && sha256_file(&dir.join(LOADER_ORIGINAL)).is_ok_and(|h| h == LOADER_SHA256),
+        asi: None,
         runtime: runtime_slot(dir)?,
         runtime_kept: dir.join(RUNTIME_ORIGINAL).is_file()
             && sha256_file(&dir.join(RUNTIME_ORIGINAL)).is_ok_and(|h| h == RUNTIME_SHA256),
@@ -252,6 +372,16 @@ pub fn inspect(dir: &Path) -> std::io::Result<Status> {
         vodka: read_checked(&dir.join(INI)).is_ok_and(|t| vodka::ini_on(&t)),
         files,
     })
+}
+
+/// Looks at `dir` and, when `options.asi_mods` is set, also validates the host `mods` folder and
+/// checks `<asi_mods>/truekeys.asi`.
+pub fn inspect_with_options(dir: &Path, options: &Options) -> std::io::Result<Status> {
+    let mut st = inspect(dir)?;
+    if let Some(mods_dir) = options.asi_mods.as_deref() {
+        st.asi = Some(inspect_asi_slot(mods_dir)?);
+    }
+    Ok(st)
 }
 
 /// Writes `bytes` to `path` through a temporary file in the same folder.
@@ -412,14 +542,18 @@ fn install_loader(dir: &Path, st: &Status, standin: &[u8], log: &mut Vec<String>
 }
 
 fn loader_error(loader: &Path, tmp: &Path, step: WriteStep, e: std::io::Error) -> String {
+    stage_error(loader, tmp, LOADER, step, e)
+}
+
+fn stage_error(target: &Path, tmp: &Path, name: &str, step: WriteStep, e: std::io::Error) -> String {
     let mut message = if cfg!(windows) {
         match step {
-            WriteStep::Create => tr_format!("creating temporary file {} for {LOADER}: {e}", tmp.display(), LOADER = LOADER, e = e),
-            WriteStep::Write => tr_format!("writing temporary file {} for {LOADER}: {e}", tmp.display(), LOADER = LOADER, e = e),
-            WriteStep::Replace => tr_format!("moving the temporary file to {}: {e}", loader.display(), e = e),
+            WriteStep::Create => tr_format!("creating temporary file {} for {LOADER}: {e}", tmp.display(), LOADER = name, e = e),
+            WriteStep::Write => tr_format!("writing temporary file {} for {LOADER}: {e}", tmp.display(), LOADER = name, e = e),
+            WriteStep::Replace => tr_format!("moving the temporary file to {}: {e}", target.display(), e = e),
         }
     } else {
-        tr_format!("writing truekeys to {}: {e}", loader.display(), e = e)
+        tr_format!("writing truekeys to {}: {e}", target.display(), e = e)
     };
     if e.kind() == std::io::ErrorKind::PermissionDenied || (cfg!(windows) && e.raw_os_error() == Some(32)) {
         message.push_str(tr(". Close the game and check write access to the folder and DLL."));
@@ -466,26 +600,106 @@ fn configure_vodka(dir: &Path, on: bool, log: &mut Vec<String>) -> Result<(), St
 /// Installs (or updates) truekeys into `dir`; `on_pengvin`: for PengVIn too (`config`: its
 /// settings file), or not, and then that part is taken out if it was there; `None` leaves it as the
 /// folder has it. `on_vodka`: the same for VODKA. `log` gets a line per step.
+#[allow(dead_code)]
 pub fn install(dir: &Path, on_pengvin: Option<bool>, on_vodka: Option<bool>, config: Option<&Path>, log: &mut Vec<String>) -> Result<(), String> {
+    let options = Options {
+        pengvin: on_pengvin,
+        vodka: on_vodka,
+        pengvin_config: config.map(Path::to_path_buf),
+        asi_mods: None,
+    };
+    install_with_options(dir, &options, log)
+}
+
+/// Installs (or updates) truekeys using `options`. When `options.asi_mods` is `Some(mods_dir)`,
+/// writes `<mods_dir>/truekeys.asi` and keeps the game's original FidelityFX loader intact
+/// (restoring it if a previous classic stand-in install left `amd_fidelityfx_loader_xbox_original.dll`).
+pub fn install_with_options(dir: &Path, options: &Options, log: &mut Vec<String>) -> Result<(), String> {
     let err = |what: &str, e: std::io::Error| format!("{what}: {e}");
-    let st = inspect(dir).map_err(|e| err(tr("reading the folder"), e))?;
+    let st = inspect_with_options(dir, options).map_err(|e| err(tr("reading the folder"), e))?;
+    install_checked(dir, &st, options, log)
+}
+
+fn install_checked(dir: &Path, st: &Status, options: &Options, log: &mut Vec<String>) -> Result<(), String> {
+    let err = |what: &str, e: std::io::Error| format!("{what}: {e}");
     let Some(game) = &st.game else {
         return Err(tr("no supported game exe in this folder (truekeys supports one build; see the README)").into());
     };
-    // Before anything in the folder changes: the DLL to put in (on Windows, the file beside the installer).
-    let standin = payload::standin()?;
-    let vodka_on = on_vodka.unwrap_or(st.vodka);
-    check_settings(dir, (vodka_on || st.vodka).then_some(vodka_on))?;
-    log.push(tr_format!("game: {} (supported build)", file_name(game)));
-    install_loader(dir, &st, standin, log)?;
-    log.push(format!(
-        "{} truekeys ({LOADER})",
-        match st.loader {
-            Loader::Truekeys { .. } if st.up_to_date() => tr("reinstalled"),
-            Loader::Truekeys { .. } => tr("updated"),
-            _ => tr("installed"),
+    let vodka_on = options.vodka.unwrap_or(st.vodka);
+    if let Some(raw_mods_dir) = options.asi_mods.as_deref() {
+        let mods_dir = resolve_asi_mods(raw_mods_dir);
+        validate_asi_mods(&mods_dir).map_err(|e| e.to_string())?;
+        // Before anything in either folder changes: verify the ASI payload, settings and slots.
+        let asi = payload::asi()?;
+        check_settings(dir, (vodka_on || st.vodka).then_some(vodka_on))?;
+        let asi_state = st.asi.as_ref().unwrap_or(&Loader::Missing);
+        if *asi_state == Loader::Unknown {
+            return Err(tr_format!(
+                "{ASI} in {} isn't truekeys (another mod?); left alone. Remove or rename it first",
+                mods_dir.display(),
+                ASI = ASI
+            ));
         }
-    ));
+        if st.standin_installed() && !st.original_kept {
+            return Err(tr_format!(
+                "the game's own {LOADER} is missing (not here, not as {LOADER_ORIGINAL}); restore the game's files (verify / reinstall) and try again",
+                LOADER = LOADER,
+                LOADER_ORIGINAL = LOADER_ORIGINAL
+            ));
+        }
+        log.push(tr_format!("game: {} (supported build)", file_name(game)));
+        if !mods_dir.is_dir() {
+            fs::create_dir_all(&mods_dir).map_err(|e| tr_format!("creating {}: {e}", mods_dir.display(), e = e))?;
+        }
+        let asi_path = mods_dir.join(ASI);
+        let tmp = asi_path.with_extension("truekeys-tmp");
+        stage_file(&asi_path, &tmp, asi).map_err(|(step, e)| stage_error(&asi_path, &tmp, ASI, step, e))?;
+        log.push(format!(
+            "{} truekeys ({})",
+            match asi_state {
+                Loader::Truekeys { .. } if st.up_to_date() => tr("reinstalled"),
+                Loader::Truekeys { .. } => tr("updated"),
+                _ => tr("installed"),
+            },
+            asi_path.display()
+        ));
+        if st.original_kept {
+            match st.loader {
+                Loader::Truekeys { .. } | Loader::Missing => {
+                    fs::rename(dir.join(LOADER_ORIGINAL), dir.join(LOADER))
+                        .map_err(|e| err(tr("putting the game's FidelityFX loader back"), e))?;
+                    log.push(tr_format!(
+                        "restored the game's {LOADER} from {LOADER_ORIGINAL}",
+                        LOADER = LOADER,
+                        LOADER_ORIGINAL = LOADER_ORIGINAL
+                    ));
+                }
+                Loader::Original => {
+                    fs::remove_file(dir.join(LOADER_ORIGINAL))
+                        .map_err(|e| tr_format!("removing {}: {e}", LOADER_ORIGINAL, e = e))?;
+                    log.push(tr_format!(
+                        "removed leftover {LOADER_ORIGINAL}",
+                        LOADER_ORIGINAL = LOADER_ORIGINAL
+                    ));
+                }
+                Loader::Unknown => {}
+            }
+        }
+    } else {
+        // Before anything in the folder changes: the DLL to put in (on Windows, the file beside the installer).
+        let standin = payload::standin()?;
+        check_settings(dir, (vodka_on || st.vodka).then_some(vodka_on))?;
+        log.push(tr_format!("game: {} (supported build)", file_name(game)));
+        install_loader(dir, st, standin, log)?;
+        log.push(format!(
+            "{} truekeys ({LOADER})",
+            match st.loader {
+                Loader::Truekeys { .. } if st.up_to_date() => tr("reinstalled"),
+                Loader::Truekeys { .. } => tr("updated"),
+                _ => tr("installed"),
+            }
+        ));
+    }
     write_file(&dir.join(LIBRARY), payload::LIBRARY).map_err(|e| err(tr("writing the icon library"), e))?;
     log.push(tr_format!("wrote the key icons ({LIBRARY})", LIBRARY = LIBRARY));
     let ini_path = dir.join(INI);
@@ -522,18 +736,21 @@ pub fn install(dir: &Path, on_pengvin: Option<bool>, on_vodka: Option<bool>, con
     // VODKA: after the bindings file is there and upgraded (the option is one of its lines).
     if vodka_on || st.vodka {
         configure_vodka(dir, vodka_on, log)?;
-    } else if on_vodka == Some(false) {
+    } else if options.vodka == Some(false) {
         // Older versions could clear the option before restoring the profile.
         vodka::retry_restore_in(dir, log)?;
     }
     #[cfg(not(windows))]
-    if on_pengvin.unwrap_or(st.pengvin()) {
-        install_pengvin(dir, &st, config, log)?;
-    } else {
-        uninstall_pengvin(dir, &st, config, log)?;
+    if options.asi_mods.is_none() {
+        let config = options.pengvin_config.as_deref();
+        if options.pengvin.unwrap_or(st.pengvin()) {
+            install_pengvin(dir, st, config, log)?;
+        } else {
+            uninstall_pengvin(dir, st, config, log)?;
+        }
     }
     #[cfg(windows)]
-    let _ = (on_pengvin, config);
+    let _ = (&options.pengvin, &options.pengvin_config);
     log.push(tr_format!("done: start {} with your host as usual", file_name(game)));
     Ok(())
 }
@@ -542,29 +759,76 @@ pub fn install(dir: &Path, on_pengvin: Option<bool>, on_vodka: Option<bool>, con
 /// truekeys made gone: the icon library, truekeys.ini and its backups, the logs, dumps and older
 /// patched copies. For an active VODKA installation, restore its profile before removing the
 /// installation. Only clean up after the original libraries are back in place.
+#[allow(dead_code)]
 pub fn uninstall(dir: &Path, config: Option<&Path>, log: &mut Vec<String>) -> Result<(), String> {
+    let options = Options {
+        pengvin_config: config.map(Path::to_path_buf),
+        ..Default::default()
+    };
+    uninstall_with_options(dir, &options, log)
+}
+
+/// Removes truekeys using `options`. When `options.asi_mods` is `Some(mods_dir)`, also removes
+/// `<mods_dir>/truekeys.asi` if it belongs to truekeys.
+pub fn uninstall_with_options(dir: &Path, options: &Options, log: &mut Vec<String>) -> Result<(), String> {
     let err = |what: &str, e: std::io::Error| format!("{what}: {e}");
-    let st = inspect(dir).map_err(|e| err(tr("reading the folder"), e))?;
+    let mut st = inspect(dir).map_err(|e| err(tr("reading the folder"), e))?;
+    let mut resolved = options.clone();
+    if let Some(raw_mods_dir) = options.asi_mods.as_deref() {
+        let mods_dir = resolve_asi_mods(raw_mods_dir);
+        check_asi_mods_name(&mods_dir).map_err(|e| e.to_string())?;
+        st.asi = Some(if mods_dir.is_dir() {
+            asi_slot(&mods_dir).map_err(|e| err(tr("reading the folder"), e))?
+        } else {
+            Loader::Missing
+        });
+        resolved.asi_mods = Some(mods_dir);
+    }
+    uninstall_checked(dir, &st, &resolved, log)
+}
+
+fn uninstall_checked(dir: &Path, st: &Status, options: &Options, log: &mut Vec<String>) -> Result<(), String> {
+    let err = |what: &str, e: std::io::Error| format!("{what}: {e}");
     // Check both originals before changing either library or a host profile.
     // A failed restore must leave the bindings and icon library for the next run.
-    if st.installed() && !st.original_kept {
+    if st.standin_installed() && !st.original_kept {
         return Err(tr_format!(
             "the game's own {LOADER} isn't here as {LOADER_ORIGINAL}; truekeys stays so the game keeps a working file. Restore the game's files (verify / reinstall) instead",
             LOADER = LOADER, LOADER_ORIGINAL = LOADER_ORIGINAL
         ));
     }
-    check_runtime_backup(&st)?;
+    check_runtime_backup(st)?;
     if st.vodka {
         vodka::switch_back_in(dir, log)?;
     }
-    if (st.installed() || st.loader == Loader::Missing) && st.original_kept {
+    let mut removed_runtime = false;
+    if let Some(mods_dir) = options.asi_mods.as_deref() {
+        let asi_path = mods_dir.join(ASI);
+        match st.asi {
+            Some(Loader::Truekeys { .. }) => {
+                fs::remove_file(&asi_path)
+                    .map_err(|e| err(&tr_format!("removing {} (is the game still running?)", asi_path.display()), e))?;
+                log.push(tr_format!("removed {}", asi_path.display()));
+                removed_runtime = true;
+            }
+            Some(Loader::Unknown) => {
+                log.push(tr_format!("{} isn't truekeys; left alone", asi_path.display()));
+            }
+            _ => {}
+        }
+    }
+    if (st.standin_installed() || st.loader == Loader::Missing) && st.original_kept {
         fs::rename(dir.join(LOADER_ORIGINAL), dir.join(LOADER))
             .map_err(|e| err(tr("putting the game's FidelityFX loader back"), e))?;
         log.push(tr_format!("removed truekeys; the game's {LOADER} is back", LOADER = LOADER));
-    } else {
+    } else if st.loader == Loader::Original && st.original_kept {
+        fs::remove_file(dir.join(LOADER_ORIGINAL))
+            .map_err(|e| tr_format!("removing {}: {e}", LOADER_ORIGINAL, e = e))?;
+        log.push(tr_format!("removed leftover {LOADER_ORIGINAL}", LOADER_ORIGINAL = LOADER_ORIGINAL));
+    } else if !removed_runtime {
         log.push(tr("truekeys isn't installed here (the game's FidelityFX loader is as it was)").into());
     }
-    uninstall_pengvin(dir, &st, config, log)?;
+    uninstall_pengvin(dir, st, options.pengvin_config.as_deref(), log)?;
     let mut first: Option<String> = None;
     let mut fail = |e: String, log: &mut Vec<String>| {
         log.push(tr_format!("failed: {e}", e = e));
@@ -1081,7 +1345,7 @@ mod tests {
         let d = folder("pengvin-slot");
         let config = d.join("config/config.toml");
         let (slot, kept) = (d.join(RUNTIME), d.join(RUNTIME_ORIGINAL));
-        let state = |runtime, runtime_kept| Status { game: None, loader: Loader::Missing, icons_current: false, original_kept: false, runtime, runtime_kept, patched_copies: vec![], vodka: false, files: vec![] };
+        let state = |runtime, runtime_kept| Status { game: None, loader: Loader::Missing, icons_current: false, original_kept: false, asi: None, runtime, runtime_kept, patched_copies: vec![], vodka: false, files: vec![] };
         let mut log = Vec::new();
         // Another file in the slot: left alone, and PengVIn's settings too.
         fs::write(&slot, b"the game's own").unwrap();
@@ -1157,6 +1421,241 @@ mod tests {
         }
         assert_eq!(fs::read(p).unwrap(), old);
         assert_eq!(fs::read(other).unwrap(), b"untouched");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn asi_payload_matches_the_built_dll() {
+        let dll = payload::asi().unwrap();
+        assert_eq!(&dll[..2], b"MZ");
+        assert!(dll.windows(MARK.len()).any(|w| w == MARK));
+        let built = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/asi/x86_64-pc-windows-msvc/release/truekeys_runtime.dll");
+        assert_eq!(dll, fs::read(built).unwrap().as_slice());
+    }
+
+    #[test]
+    fn native_asi_first_install_writes_asi_and_keeps_original_loader() {
+        let d = folder("asi-first-install");
+        let game_dir = d.join("game");
+        let host_dir = d.join("lmb");
+        let mods_dir = host_dir.join("mods");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(&host_dir).unwrap();
+        fs::write(game_dir.join(LOADER), b"stock fidelityfx loader").unwrap();
+
+        // Missing parent directory fails fast.
+        let bad_parent = d.join("missing-host").join("mods");
+        assert!(inspect_with_options(&game_dir, &Options { asi_mods: Some(bad_parent.clone()), ..Default::default() }).is_err());
+        assert!(install_with_options(&game_dir, &Options { asi_mods: Some(bad_parent), ..Default::default() }, &mut vec![]).is_err());
+
+        // A file in place of mods_dir fails fast.
+        let file_mods = host_dir.join("not-a-dir");
+        fs::write(&file_mods, b"x").unwrap();
+        assert!(inspect_with_options(&game_dir, &Options { asi_mods: Some(file_mods), ..Default::default() }).is_err());
+
+        // Valid parent with not-yet-created mods_dir: inspect succeeds and install creates it.
+        let options = Options { asi_mods: Some(mods_dir.clone()), ..Default::default() };
+        let mut st = inspect_with_options(&game_dir, &options).unwrap();
+        assert_eq!(st.asi, Some(Loader::Missing));
+        assert!(!st.installed());
+        st.game = Some(game_dir.join("game.exe"));
+        st.loader = Loader::Original;
+
+        let mut log = Vec::new();
+        install_checked(&game_dir, &st, &options, &mut log).unwrap();
+
+        assert!(mods_dir.is_dir());
+        assert_eq!(fs::read(mods_dir.join(ASI)).unwrap(), payload::asi().unwrap());
+        assert_eq!(fs::read(game_dir.join(LIBRARY)).unwrap(), payload::LIBRARY);
+        assert_eq!(fs::read_to_string(game_dir.join(INI)).unwrap(), payload::INI);
+        // Stock FidelityFX loader is untouched and no _original backup was created.
+        assert_eq!(fs::read(game_dir.join(LOADER)).unwrap(), b"stock fidelityfx loader");
+        assert!(!game_dir.join(LOADER_ORIGINAL).exists());
+
+        let after = inspect_with_options(&game_dir, &options).unwrap();
+        assert_eq!(after.asi, Some(Loader::Truekeys { current: true }));
+        assert!(after.installed());
+        assert!(after.up_to_date());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn native_asi_migrates_from_classic_standin_and_restores_original_loader() {
+        let d = folder("asi-migrate-standin");
+        let game_dir = d.join("game");
+        let mods_dir = d.join("lmb").join("mods");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(game_dir.join(LOADER), payload::standin().unwrap()).unwrap();
+        fs::write(game_dir.join(LOADER_ORIGINAL), b"stock fidelityfx loader").unwrap();
+
+        let options = Options { asi_mods: Some(mods_dir.clone()), ..Default::default() };
+        let mut st = inspect_with_options(&game_dir, &options).unwrap();
+        assert!(st.standin_installed());
+        assert_eq!(st.asi, Some(Loader::Missing));
+        st.game = Some(game_dir.join("game.exe"));
+
+        // Without verified original backup, migration refuses (Fail-Fast) without writing truekeys.asi.
+        st.original_kept = false;
+        assert!(install_checked(&game_dir, &st, &options, &mut vec![]).is_err());
+        assert!(!mods_dir.join(ASI).exists());
+
+        // With verified original backup, migration writes truekeys.asi, restores original loader and removes _original.dll.
+        st.original_kept = true;
+        let mut log = Vec::new();
+        install_checked(&game_dir, &st, &options, &mut log).unwrap();
+
+        assert_eq!(fs::read(mods_dir.join(ASI)).unwrap(), payload::asi().unwrap());
+        assert_eq!(fs::read(game_dir.join(LOADER)).unwrap(), b"stock fidelityfx loader");
+        assert!(!game_dir.join(LOADER_ORIGINAL).exists());
+        assert_eq!(fs::read(game_dir.join(LIBRARY)).unwrap(), payload::LIBRARY);
+        assert!(game_dir.join(INI).is_file());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn native_asi_update_replaces_stale_asi_and_keeps_custom_bindings() {
+        let d = folder("asi-update");
+        let game_dir = d.join("game");
+        let mods_dir = d.join("vodka").join("mods");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(game_dir.join(LOADER), b"stock fidelityfx loader").unwrap();
+
+        // Stale truekeys.asi containing the truekeys marker but older bytes.
+        let mut stale_asi = payload::asi().unwrap().to_vec();
+        stale_asi.push(0);
+        fs::write(mods_dir.join(ASI), &stale_asi).unwrap();
+        fs::write(game_dir.join(LIBRARY), b"old icons").unwrap();
+
+        // Player-customized ini derived from an earlier default (or current default with custom edit).
+        let base_ini = payload::PREVIOUS_INIS.first().map(|(_, text)| *text).unwrap_or(payload::INI);
+        let custom_line = "K = JUMP";
+        let custom_ini = format!("{base_ini}\n[foot]\n{custom_line}\n");
+        fs::write(game_dir.join(INI), &custom_ini).unwrap();
+
+        let options = Options { asi_mods: Some(mods_dir.clone()), ..Default::default() };
+        let mut st = inspect_with_options(&game_dir, &options).unwrap();
+        assert_eq!(st.asi, Some(Loader::Truekeys { current: false }));
+        assert!(st.installed());
+        assert!(!st.up_to_date());
+        st.game = Some(game_dir.join("game.exe"));
+        st.loader = Loader::Original;
+
+        let mut log = Vec::new();
+        install_checked(&game_dir, &st, &options, &mut log).unwrap();
+
+        assert_eq!(fs::read(mods_dir.join(ASI)).unwrap(), payload::asi().unwrap());
+        assert_eq!(fs::read(game_dir.join(LIBRARY)).unwrap(), payload::LIBRARY);
+        assert_eq!(fs::read(game_dir.join(LOADER)).unwrap(), b"stock fidelityfx loader");
+        let updated_ini = fs::read_to_string(game_dir.join(INI)).unwrap();
+        assert!(updated_ini.contains(custom_line), "custom binding lost:\n{updated_ini}");
+
+        let after = inspect_with_options(&game_dir, &options).unwrap();
+        assert_eq!(after.asi, Some(Loader::Truekeys { current: true }));
+        assert!(after.up_to_date());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn native_asi_uninstall_cleans_asi_and_game_artifacts() {
+        let d = folder("asi-uninstall");
+        let game_dir = d.join("game");
+        let mods_dir = d.join("suspect").join("mods");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(game_dir.join(LOADER), b"stock fidelityfx loader").unwrap();
+        fs::write(mods_dir.join("other_mod.asi"), b"other").unwrap();
+        fs::write(mods_dir.join(ASI), payload::asi().unwrap()).unwrap();
+        fs::write(game_dir.join(LIBRARY), payload::LIBRARY).unwrap();
+        fs::write(game_dir.join(INI), payload::INI).unwrap();
+        fs::write(game_dir.join("truekeys.log"), b"log").unwrap();
+
+        let options = Options { asi_mods: Some(mods_dir.clone()), ..Default::default() };
+        let st = inspect_with_options(&game_dir, &options).unwrap();
+        assert!(st.anything());
+        assert!(st.installed());
+
+        let mut log = Vec::new();
+        uninstall_with_options(&game_dir, &options, &mut log).unwrap();
+
+        assert!(!mods_dir.join(ASI).exists());
+        assert_eq!(fs::read(mods_dir.join("other_mod.asi")).unwrap(), b"other");
+        assert!(!game_dir.join(LIBRARY).exists());
+        assert!(!game_dir.join(INI).exists());
+        assert!(!game_dir.join("truekeys.log").exists());
+        assert_eq!(fs::read(game_dir.join(LOADER)).unwrap(), b"stock fidelityfx loader");
+        assert!(!inspect_with_options(&game_dir, &options).unwrap().anything());
+
+        // Unrecognized truekeys.asi is neither overwritten on install nor deleted on uninstall.
+        fs::write(mods_dir.join(ASI), b"foreign asi").unwrap();
+        let mut foreign = inspect_with_options(&game_dir, &options).unwrap();
+        assert_eq!(foreign.asi, Some(Loader::Unknown));
+        foreign.game = Some(game_dir.join("game.exe"));
+        assert!(install_checked(&game_dir, &foreign, &options, &mut vec![]).is_err());
+        uninstall_with_options(&game_dir, &options, &mut vec![]).unwrap();
+        assert_eq!(fs::read(mods_dir.join(ASI)).unwrap(), b"foreign asi");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn resolve_and_validate_asi_mods_expands_env_and_rejects_bad_paths() {
+        let d = folder("asi-path-validation");
+        let game_dir = d.join("game");
+        let host_dir = d.join("Suspect");
+        let mods_dir = host_dir.join("mods");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(&mods_dir).unwrap();
+
+        // Pure whitespace path is rejected.
+        assert!(inspect_asi_slot(Path::new("   ")).is_err());
+        assert!(uninstall_with_options(&game_dir, &Options { asi_mods: Some(PathBuf::from("  \t ")), ..Default::default() }, &mut vec![]).is_err());
+
+        // Path ending in .asi (whether or not the file exists) is rejected cleanly.
+        let asi_file_path = mods_dir.join(ASI);
+        let err = inspect_asi_slot(&asi_file_path).unwrap_err().to_string();
+        assert!(err.contains(".asi"), "{err}");
+        assert!(uninstall_with_options(&game_dir, &Options { asi_mods: Some(asi_file_path.clone()), ..Default::default() }, &mut vec![]).is_err());
+        fs::write(&asi_file_path, payload::asi().unwrap()).unwrap();
+        assert!(inspect_asi_slot(&asi_file_path).is_err());
+        fs::remove_file(&asi_file_path).unwrap();
+
+        // A directory named `truekeys.asi` inside mods_dir is reported as Loader::Unknown, not Missing.
+        fs::create_dir(&asi_file_path).unwrap();
+        assert_eq!(inspect_asi_slot(&mods_dir).unwrap(), Loader::Unknown);
+        let mut st_dir = inspect_with_options(&game_dir, &Options { asi_mods: Some(mods_dir.clone()), ..Default::default() }).unwrap();
+        assert_eq!(st_dir.asi, Some(Loader::Unknown));
+        st_dir.game = Some(game_dir.join("game.exe"));
+        assert!(install_checked(&game_dir, &st_dir, &Options { asi_mods: Some(mods_dir.clone()), ..Default::default() }, &mut vec![]).is_err());
+        fs::remove_dir(&asi_file_path).unwrap();
+
+        // %VAR% expansion works (using a real existing env var like TEMP/TMP or PATH root, plus unknown vars preserved).
+        let (var_name, var_val) = ["TEMP", "TMP", "LOCALAPPDATA", "HOME"]
+            .into_iter()
+            .find_map(|k| std::env::var_os(k).map(|v| (k, PathBuf::from(v))))
+            .expect("at least one standard env var present");
+        let expanded = resolve_asi_mods(Path::new(&format!("  %{var_name}%\\Suspect\\mods  ")));
+        assert_eq!(expanded, var_val.join("Suspect").join("mods"));
+        // Undefined %VAR% is left intact without eating subsequent valid %VAR%.
+        let mixed = resolve_asi_mods(Path::new(&format!("prefix%NO_SUCH_TRUEKEYS_VAR_12345%mid%{var_name}%")));
+        assert_eq!(
+            mixed,
+            PathBuf::from(format!("prefix%NO_SUCH_TRUEKEYS_VAR_12345%mid{}", var_val.display()))
+        );
+        // End-to-end inspect + install + uninstall through %VAR% path inside temp dir.
+        if let Some(rel) = mods_dir.strip_prefix(&var_val).ok() {
+            let env_mods = PathBuf::from(format!("  %{var_name}%\\{}  ", rel.display()));
+            let opts = Options { asi_mods: Some(env_mods), ..Default::default() };
+            let mut st = inspect_with_options(&game_dir, &opts).unwrap();
+            assert_eq!(st.asi, Some(Loader::Missing));
+            st.game = Some(game_dir.join("game.exe"));
+            st.loader = Loader::Original;
+            install_checked(&game_dir, &st, &opts, &mut vec![]).unwrap();
+            assert_eq!(fs::read(mods_dir.join(ASI)).unwrap(), payload::asi().unwrap());
+            uninstall_with_options(&game_dir, &opts, &mut vec![]).unwrap();
+            assert!(!mods_dir.join(ASI).exists());
+        }
+
         fs::remove_dir_all(&d).unwrap();
     }
 }
