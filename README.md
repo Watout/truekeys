@@ -132,9 +132,9 @@ two files look alike but mean different things, and VODKA stops with an error su
 
 Without the option, `truekeys-run<N>.log` says when VODKA's mode is on.
 
-### Native hosts (LMB v0.9.x, VODKA Continued Native, Suspect Native)
+### Native and ASI hosts (LMB v0.9.x / v0.8.x, VODKA Continued Native, Suspect Native)
 
-Native ASI hosts load `truekeys.asi` from their own `mods` folder rather than replacing the game's
+ASI-capable hosts load `truekeys.asi` from their own `mods` folder rather than replacing the game's
 FidelityFX loader DLL. The Windows release zip ships `truekeys.asi` beside `truekeys.exe`.
 
 In the installer's **Install** tab, turn on **Native host (`truekeys.asi`)** and select your host's
@@ -144,15 +144,23 @@ folder, and leaves the game's `amd_fidelityfx_loader_xbox.dll` untouched (if a c
 install is present with its verified `_original.dll` backup, the installer restores the stock
 loader automatically).
 
-- **larp-more-better (LMB) v0.9.x Native:** install to `<lmb>\mods\truekeys.asi`. Do **not**
+- **larp-more-better (LMB) v0.9.x Native:** install to `<lmb_root>\mods\truekeys.asi`. Do **not**
   replace `amd_fidelityfx_loader_xbox.dll` in the game folder (LMB's title-loader check rejects
   stand-in replacement).
+- **larp-more-better (LMB) v0.8.x Hosted:** install to `<lmb_root>\bin\mods\truekeys.asi` (or use
+  the classic stand-in install in the game folder). Note that `<lmb_root>\mods\` at the root is
+  **not** scanned by `bin\larp.exe` in v0.8.1, and LMB's own keyboard & mouse mode should be turned
+  off in `lmb.toml` (or the F10 overlay) while using truekeys.
 - **VODKA Continued Native:** requires **v1.1.4+** (v1.1.3 forces `LARP_NO_MODS=1` and skips ASI
   mods). Install to `<vodka>\mods\truekeys.asi` (and enable **I use VODKA** / `--vodka` if VODKA's
   own keyboard & mouse mode is enabled).
 - **Suspect Native v3.x:** ships with a built-in TrueKeys v0.6.2 that reads
   `%LOCALAPPDATA%\Suspect\native\home\truekeys.ini`. To use a newer external build from this
   repository instead, install to `%LOCALAPPDATA%\Suspect\mods\truekeys.asi`.
+
+Do **not** drop `truekeys.dll` (the stand-in build) directly into `mods\` or `plugins\` — it
+imports `amd_fidelityfx_loader_xbox_original.dll` from the same folder and will fail to load
+there. Also do not place copies of `truekeys.asi` in both `mods\` and `plugins\` at the same time.
 
 ### Antivirus warnings
 
@@ -263,7 +271,7 @@ the same prefix.
 
 | Host | Which build to use |
 | --- | --- |
-| LMB v0.9.x, VODKA Continued 1.1.4+, Suspect Native | Windows editor and matching `mods/truekeys.asi` |
+| LMB v0.8.x (`bin\mods\`) / v0.9.x (`mods\`), VODKA Continued 1.1.4+, Suspect Native | Windows editor and matching `truekeys.asi` |
 | VODKA and other Windows DLL hosts | Windows editor and its matching `truekeys.dll`. Follow the VODKA setup above where applicable. |
 | PengVIn | Linux editor with **I use PengVIn** selected when installing or updating |
 | Wine or Proton | Linux editor with access to the same game folder and shared memory, or Windows editor in the same Wine prefix |
