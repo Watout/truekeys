@@ -847,9 +847,8 @@ unsafe extern "system" fn read_keyboards_restore() {
         let f: unsafe extern "system" fn() = core::mem::transmute(orig);
         f();
     }
-    if host::os::focused_window().is_some() {
-        host::keys::write_current_keys(|vk| host::os::async_key_down(i32::from(vk)));
-    }
+    let focused = host::os::focused_window().is_some();
+    host::keys::write_current_keys(|vk| focused && host::os::async_key_down(i32::from(vk)));
 }
 
 /// The mod's per-frame step. It runs right after the game's input update ([`input_update`]): once
@@ -1165,8 +1164,11 @@ unsafe fn native_replaced_update_pad(base: usize, size: usize) -> bool {
     bytes != UPDATE_PAD_PROLOGUE && (bytes[0] == 0xE9 || (bytes[0] == 0xFF && bytes[1] == 0x25))
 }
 
-/// Installs all 4 pad writer entry detours atomically (pre-checks every prologue first; zero
-/// writes if any check fails).
+/// Installs all 4 pad writer entry detours in two phases:
+/// 1. Pre-check all 4 prologues and prepare all 4 trampolines (zero entry writes on any failure;
+///    uncommitted trampolines are freed automatically on drop).
+/// 2. Publish all 4 trampoline addresses with `Release` ordering BEFORE patching any entry.
+/// 3. Commit all 4 entry patches.
 unsafe fn install_pad_entry_detours(base: usize, size: usize) -> Result<(), String> {
     let targets: [(u32, usize, &AtomicUsize); 4] = [
         (WRITE_BUTTON, write_button_entry as *const () as usize, &ORIG_WRITE_BUTTON),
@@ -1192,14 +1194,34 @@ unsafe fn install_pad_entry_detours(base: usize, size: usize) -> Result<(), Stri
         };
         lens[i] = len;
     }
+    let mut prepared: alloc::vec::Vec<(u32, &AtomicUsize, host::hook::PreparedDetour)> =
+        alloc::vec::Vec::with_capacity(targets.len());
     for (&(rva, wrapper, slot), len) in targets.iter().zip(lens) {
-        let Some(tramp) = host::hook::install_entry_detour(base, rva, len, wrapper) else {
+        let Some(detour) = host::hook::prepare_entry_detour(base, rva, len, wrapper) else {
             return Err(alloc::format!(
-                "pad entry detour failed at {:#x} (prologue {len}B)",
+                "pad entry detour prepare failed at {:#x} (prologue {len}B)",
                 0x1_4000_0000u64 + u64::from(rva)
             ));
         };
-        slot.store(tramp, Ordering::Release);
+        prepared.push((rva, slot, detour));
+    }
+    // Publish every trampoline address with Release ordering before any entry is patched.
+    for &(_, slot, ref detour) in &prepared {
+        slot.store(detour.trampoline(), Ordering::Release);
+    }
+    let mut committed = 0usize;
+    for (rva, slot, detour) in prepared {
+        if host::hook::commit_entry_detour(detour).is_none() {
+            slot.store(0, Ordering::Release);
+            for &(_, _, later_slot) in &targets[committed + 1..] {
+                later_slot.store(0, Ordering::Release);
+            }
+            return Err(alloc::format!(
+                "pad entry detour commit failed at {:#x}",
+                0x1_4000_0000u64 + u64::from(rva)
+            ));
+        }
+        committed += 1;
     }
     Ok(())
 }

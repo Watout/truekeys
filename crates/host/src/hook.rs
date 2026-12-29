@@ -144,6 +144,17 @@ fn decode_modrm(bytes: &[u8], pos: usize) -> Option<(usize, u8)> {
     (next <= bytes.len()).then_some((next, reg))
 }
 
+fn decode_vex_0f(bytes: &[u8], pos: usize, op2: u8) -> Option<usize> {
+    match op2 {
+        0x10 | 0x11 | 0x28 | 0x29 | 0x2E | 0x2F | 0x57 | 0x58 | 0x59 | 0x5C | 0x5D | 0x5E | 0x5F
+        | 0x6E | 0x7E | 0xEF => {
+            let (next, _) = decode_modrm(bytes, pos)?;
+            Some(next)
+        }
+        _ => None,
+    }
+}
+
 fn decode_safe_insn(bytes: &[u8], mut pos: usize) -> Option<usize> {
     let mut legacy: u8 = 0;
     let b = *bytes.get(pos)?;
@@ -163,8 +174,52 @@ fn decode_safe_insn(bytes: &[u8], mut pos: usize) -> Option<usize> {
     let op = *bytes.get(pos)?;
     pos += 1;
     match op {
+        // 2-byte VEX (implicit 0x0F map): valid only with no preceding legacy or REX prefix.
+        0xC5 => {
+            if legacy != 0 || rex != 0 {
+                return None;
+            }
+            let _vex2 = *bytes.get(pos)?;
+            pos += 1;
+            let op2 = *bytes.get(pos)?;
+            pos += 1;
+            decode_vex_0f(bytes, pos, op2)
+        }
+        // 3-byte VEX: valid only with no preceding legacy or REX prefix, and strictly map 1 (0x0F).
+        0xC4 => {
+            if legacy != 0 || rex != 0 {
+                return None;
+            }
+            let vex2 = *bytes.get(pos)?;
+            let _vex3 = *bytes.get(pos + 1)?;
+            if (vex2 & 0x1F) != 1 {
+                return None;
+            }
+            pos += 2;
+            let op2 = *bytes.get(pos)?;
+            pos += 1;
+            decode_vex_0f(bytes, pos, op2)
+        }
         // push r64
         0x50..=0x57 => (!has_f2_f3).then_some(pos),
+        // mov reg, imm (imm64 with REX.W, imm16 with 0x66 and !REX.W, else imm32)
+        0xB8..=0xBF => {
+            if has_f2_f3 {
+                return None;
+            }
+            let imm = if rex_w { 8 } else if has_66 { 2 } else { 4 };
+            let end = pos.checked_add(imm)?;
+            (end <= bytes.len()).then_some(end)
+        }
+        // Group 1 r/m8, imm8
+        0x80 => {
+            if has_f2_f3 {
+                return None;
+            }
+            let (next, _) = decode_modrm(bytes, pos)?;
+            let end = next.checked_add(1)?;
+            (end <= bytes.len()).then_some(end)
+        }
         // add/or/adc/sbb/and/sub/xor/cmp r/m, imm32 (imm16 with 0x66 and !REX.W)
         0x81 => {
             if has_f2_f3 {
@@ -203,6 +258,18 @@ fn decode_safe_insn(bytes: &[u8], mut pos: usize) -> Option<usize> {
             }
             let (next, _) = decode_modrm(bytes, pos)?;
             Some(next)
+        }
+        // mov r/m8, imm8; only /0 is mov (rejects XABORT 0xC6 0xF8 and invalid encodings)
+        0xC6 => {
+            if has_f2_f3 {
+                return None;
+            }
+            let (next, reg) = decode_modrm(bytes, pos)?;
+            if reg != 0 {
+                return None;
+            }
+            let end = next.checked_add(1)?;
+            (end <= bytes.len()).then_some(end)
         }
         // mov r/m, imm32 (imm16 with 0x66 and !REX.W); only /0 is mov
         0xC7 => {
@@ -270,14 +337,58 @@ pub fn safe_prologue_len(bytes: &[u8], min_len: usize) -> Option<usize> {
     Some(pos)
 }
 
-/// Installs a function-entry detour at `base + rva` by relocating `prologue_len` bytes into a
-/// newly allocated trampoline (`prologue + jmp [rip+0]; dq resume`) and overwriting the entry
-/// with `E9 rel32` (through [`reach`] when needed) plus NOP padding. Returns the trampoline address.
+static VIRTUAL_FREE: win::Lazy = win::Lazy::new("kernel32.dll", "VirtualFree");
+const MEM_RELEASE: u32 = 0x8000;
+
+unsafe fn free_trampoline(addr: usize) {
+    let vf = VIRTUAL_FREE.get();
+    if addr != 0 && vf != 0 {
+        let free: extern "system" fn(usize, usize, u32) -> i32 = core::mem::transmute(vf);
+        free(addr, 0, MEM_RELEASE);
+    }
+}
+
+/// A prepared function-entry detour whose trampoline page is allocated, executable, and flushed,
+/// and whose entry patch bytes (`E9 rel32` + NOPs) are ready, without having modified the target
+/// function entry yet. Dropping without [`commit_entry_detour`] frees the trampoline page.
+pub struct PreparedDetour {
+    entry: usize,
+    tramp: usize,
+    patch: [u8; 32],
+    len: usize,
+}
+
+impl PreparedDetour {
+    /// The trampoline address for invoking the original function (valid to publish before commit).
+    pub fn trampoline(&self) -> usize {
+        self.tramp
+    }
+}
+
+impl Drop for PreparedDetour {
+    fn drop(&mut self) {
+        if self.tramp != 0 {
+            // SAFETY: `self.tramp` was allocated by `prepare_entry_detour` and never committed.
+            unsafe { free_trampoline(self.tramp) };
+            self.tramp = 0;
+        }
+    }
+}
+
+/// Phase 1 of a two-phase function-entry detour: allocates and populates the trampoline page
+/// (`prologue + jmp [rip+0]; dq resume`), marks it RX (falling back to RWX), flushes icache,
+/// and resolves `reach(base, entry, replacement)` + the 5-byte `E9 rel32` patch bytes.
+/// Does NOT modify `base + rva`.
 ///
 /// # Safety
 /// `base + rva` must point to a valid function entry whose first `prologue_len` bytes were
 /// validated by [`safe_prologue_len`] as position-independent, non-branching instructions.
-pub unsafe fn install_entry_detour(base: usize, rva: u32, prologue_len: usize, replacement: usize) -> Option<usize> {
+pub unsafe fn prepare_entry_detour(
+    base: usize,
+    rva: u32,
+    prologue_len: usize,
+    replacement: usize,
+) -> Option<PreparedDetour> {
     if !(5..=32).contains(&prologue_len) {
         return None;
     }
@@ -313,6 +424,7 @@ pub unsafe fn install_entry_detour(base: usize, rva: u32, prologue_len: usize, r
         if vp(tramp, 4096, PAGE_EXECUTE_READ, &mut old) == 0
             && vp(tramp, 4096, PAGE_EXECUTE_READWRITE, &mut old) == 0
         {
+            free_trampoline(tramp);
             return None;
         }
     }
@@ -326,10 +438,31 @@ pub unsafe fn install_entry_detour(base: usize, rva: u32, prologue_len: usize, r
     let mut patch = [0x90u8; 32];
     patch[0] = 0xE9;
     patch[1..5].copy_from_slice(&rel.to_le_bytes());
-    if !write(entry, &patch[..prologue_len]) {
+    Some(PreparedDetour { entry, tramp, patch, len: prologue_len })
+}
+
+/// Phase 2 of a two-phase function-entry detour: writes the prepared `E9 rel32` + NOP bytes into
+/// the target function entry and returns the live trampoline address. On write failure, drops
+/// `prepared` (releasing its trampoline page) and returns `None`.
+///
+/// # Safety
+/// Callers must have already published `prepared.trampoline()` to any wrapper static before commit.
+pub unsafe fn commit_entry_detour(mut prepared: PreparedDetour) -> Option<usize> {
+    if !write(prepared.entry, &prepared.patch[..prepared.len]) {
         return None;
     }
+    let tramp = prepared.tramp;
+    prepared.tramp = 0;
     Some(tramp)
+}
+
+/// Convenience one-shot entry detour (prepare + commit).
+///
+/// # Safety
+/// Same requirements as [`prepare_entry_detour`].
+pub unsafe fn install_entry_detour(base: usize, rva: u32, prologue_len: usize, replacement: usize) -> Option<usize> {
+    let prepared = prepare_entry_detour(base, rva, prologue_len, replacement)?;
+    commit_entry_detour(prepared)
 }
 
 /// The stock `call rel32` at `site` (RVA) calling `target` (RVA)?
@@ -421,6 +554,32 @@ mod tests {
         // xorps xmm0, xmm0 (3B) + ucomiss xmm0, xmm1 (3B)
         let sse_cmp = [0x0F, 0x57, 0xC0, 0x0F, 0x2E, 0xC1];
         assert_eq!(safe_prologue_len(&sse_cmp, 5), Some(6));
+
+        // Real Zen 2 / AVX game prologue: sub rsp, 0x38 (4B); vmovss xmm2, [rcx+0x3D4] (8B)
+        let vex2_game = [0x48, 0x83, 0xEC, 0x38, 0xC5, 0xFA, 0x10, 0x91, 0xD4, 0x03, 0x00, 0x00];
+        assert_eq!(safe_prologue_len(&vex2_game, 5), Some(12));
+
+        // 3-byte VEX (map 1 = 0x0F): vmovss [r8+0x10], xmm9 (C4 41 7A 11 48 10)
+        let vex3 = [0xC4, 0x41, 0x7A, 0x11, 0x48, 0x10];
+        assert_eq!(safe_prologue_len(&vex3, 5), Some(6));
+
+        // 3-byte VEX map 1 with SIB + disp8: vmovaps [rsp+0x20], xmm8 (C4 61 78 29 44 24 20)
+        let vex3_sib = [0xC4, 0x61, 0x78, 0x29, 0x44, 0x24, 0x20];
+        assert_eq!(safe_prologue_len(&vex3_sib, 5), Some(7));
+
+        // Real game small function prologue: mov r9d, ecx (3B); mov eax, 0xFFFFFFFF (5B)
+        let mov_imm32 = [0x41, 0x89, 0xC9, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert_eq!(safe_prologue_len(&mov_imm32, 5), Some(8));
+
+        // mov rax, imm64 (10B) and mov ax, imm16 (4B) + push rbx (1B)
+        let mov_imm64 = [0x48, 0xB8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        assert_eq!(safe_prologue_len(&mov_imm64, 5), Some(10));
+        let mov_imm16 = [0x66, 0xB8, 0x34, 0x12, 0x53];
+        assert_eq!(safe_prologue_len(&mov_imm16, 5), Some(5));
+
+        // Group 1 r/m8, imm8 (0x80) and mov r/m8, imm8 (0xC6 /0)
+        let grp1_c6 = [0x80, 0x79, 0x10, 0x00, 0xC6, 0x41, 0x20, 0x01];
+        assert_eq!(safe_prologue_len(&grp1_c6, 5), Some(8));
     }
 
     #[test]
@@ -431,8 +590,21 @@ mod tests {
         assert_eq!(safe_prologue_len(&[0x8B, 0x05, 0x10, 0x00, 0x00, 0x00], 5), None);
         // RIP-relative SSE movss xmm0, [rip + 0x10]
         assert_eq!(safe_prologue_len(&[0xF3, 0x0F, 0x10, 0x05, 0x10, 0x00, 0x00, 0x00], 5), None);
+        // RIP-relative 2-byte VEX: vmovss xmm0, [rip + 0x10]
+        assert_eq!(safe_prologue_len(&[0xC5, 0xFA, 0x10, 0x05, 0x10, 0x00, 0x00, 0x00], 5), None);
+        // RIP-relative 3-byte VEX: vmovss xmm8, [rip + 0x10]
+        assert_eq!(safe_prologue_len(&[0xC4, 0x61, 0x7A, 0x10, 0x05, 0x10, 0x00, 0x00, 0x00], 5), None);
         // RIP-relative on second instruction still rejected
         assert_eq!(safe_prologue_len(&[0x56, 0x57, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00], 5), None);
+
+        // Invalid VEX: 3-byte VEX non-map-1 (map 2 = 0F 38, map 3 = 0F 3A)
+        assert_eq!(safe_prologue_len(&[0xC4, 0xE2, 0x79, 0x18, 0x01], 5), None);
+        assert_eq!(safe_prologue_len(&[0xC4, 0xE3, 0x79, 0x0A, 0xC0, 0x00], 5), None);
+        // Invalid VEX: preceding legacy or REX prefix
+        assert_eq!(safe_prologue_len(&[0x66, 0xC5, 0xFA, 0x10, 0x41, 0x10], 5), None);
+        assert_eq!(safe_prologue_len(&[0xF3, 0xC5, 0xFA, 0x10, 0x41, 0x10], 5), None);
+        assert_eq!(safe_prologue_len(&[0x48, 0xC5, 0xFA, 0x10, 0x41, 0x10], 5), None);
+        assert_eq!(safe_prologue_len(&[0x66, 0xC4, 0x41, 0x7A, 0x11, 0x48, 0x10], 5), None);
 
         // Branches and calls
         assert_eq!(safe_prologue_len(&[0xE9, 0x00, 0x00, 0x00, 0x00], 5), None);
@@ -443,7 +615,8 @@ mod tests {
         assert_eq!(safe_prologue_len(&[0x0F, 0x84, 0x10, 0x00, 0x00, 0x00], 5), None);
         assert_eq!(safe_prologue_len(&[0x56, 0xC3, 0x90, 0x90, 0x90], 5), None);
 
-        // Invalid C7 /reg != 0 (e.g. XBEGIN C7 F8 ...)
+        // Invalid C6 /reg != 0 (e.g. XABORT C6 F8 imm8) and C7 /reg != 0 (e.g. XBEGIN C7 F8 ...)
+        assert_eq!(safe_prologue_len(&[0xC6, 0xF8, 0x00, 0x56, 0x57], 5), None);
         assert_eq!(safe_prologue_len(&[0xC7, 0xF8, 0x00, 0x00, 0x00, 0x00], 5), None);
         // Invalid LEA mod == 3
         assert_eq!(safe_prologue_len(&[0x48, 0x8D, 0xC0, 0x56, 0x57], 5), None);

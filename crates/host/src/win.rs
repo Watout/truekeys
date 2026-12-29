@@ -137,50 +137,88 @@ unsafe fn data_dir(base: usize, index: usize) -> (usize, usize) {
 /// itself, and the descriptors are still where the original header said.
 static IMPORT_DIR: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
+/// The mapped PE32+ image's `SizeOfImage`, after verifying DOS/NT header offsets and signatures;
+/// 0 if the header is invalid or truncated.
+unsafe fn image_size(base: usize) -> usize {
+    if base == 0 || rd::<u16>(base) != 0x5A4D {
+        return 0;
+    }
+    let e_lfanew = rd::<u32>(base + 0x3C) as usize;
+    if !(0x40..=0x1000).contains(&e_lfanew) {
+        return 0;
+    }
+    let nt = base + e_lfanew;
+    if rd::<u32>(nt) != 0x0000_4550 || rd::<u16>(nt + 0x18) != 0x020B {
+        return 0;
+    }
+    let size = rd::<u32>(nt + 0x18 + 56) as usize;
+    let min_headers = e_lfanew.saturating_add(0x18 + 0x70 + 16);
+    if size < min_headers {
+        return 0;
+    }
+    size
+}
+
 /// The mapped image header's import directory (rva, size).
 unsafe fn header_import_dir(base: usize) -> (u32, u32) {
+    if image_size(base) == 0 {
+        return (0, 0);
+    }
     let (rva, size) = data_dir(base, 1);
     (rva as u32, size as u32)
 }
 
 /// The bound address of `name` in the import directory `(rva, size)` of the image at `base`.
 unsafe fn imported_from_dir(base: usize, rva: u32, size: u32, name: &str) -> usize {
-    if rva == 0 || size == 0 {
+    let img_size = image_size(base);
+    if rva == 0 || size < 20 || img_size == 0 {
         return 0;
     }
-    let mut desc = base + rva as usize;
-    loop {
+    let mut offset = 0usize;
+    while offset.saturating_add(20) <= size as usize
+        && (rva as usize).saturating_add(offset).saturating_add(20) <= img_size
+    {
+        let desc = base + rva as usize + offset;
         let (lookup, dll_name, iat) = (rd::<u32>(desc), rd::<u32>(desc + 12), rd::<u32>(desc + 16));
         if dll_name == 0 {
             return 0;
         }
-        if iat == 0 {
-            desc += 20;
+        // Never treat a bound IAT as an ILT (lookup == 0): reading bound pointers as RVAs faults.
+        if lookup == 0 || iat == 0 {
+            offset += 20;
             continue;
         }
-        let names = if lookup != 0 { lookup } else { iat } as usize;
-        let mut i = 0;
+        let mut i = 0usize;
         loop {
-            let entry = rd::<u64>(base + names + 8 * i);
+            let slot_off = 8usize.saturating_mul(i);
+            let lookup_rva = (lookup as usize).saturating_add(slot_off);
+            let iat_rva = (iat as usize).saturating_add(slot_off);
+            if lookup_rva.saturating_add(8) > img_size || iat_rva.saturating_add(8) > img_size {
+                break;
+            }
+            let entry = rd::<u64>(base + lookup_rva);
             if entry == 0 {
                 break;
             }
-            // By name (not by ordinal): a hint word, then the name.
-            if entry >> 63 == 0 && cstr_eq(base + (entry as usize & 0x7FFF_FFFF) + 2, name) {
-                let addr = rd::<usize>(base + iat as usize + 8 * i);
-                if addr != 0 {
-                    return addr;
+            // By-name import in PE32+: high 33 bits must be zero (not ordinal / not a bound pointer).
+            if entry >> 31 == 0 {
+                let name_rva = (entry as usize & 0x7FFF_FFFF).saturating_add(2);
+                if name_rva.saturating_add(name.len()) < img_size && cstr_eq(base + name_rva, name) {
+                    let addr = rd::<usize>(base + iat_rva);
+                    // Exclude unbound IAT slots where the IAT still holds the ILT RVA entry.
+                    if addr != 0 && addr as u64 != entry {
+                        return addr;
+                    }
                 }
             }
             i += 1;
         }
-        desc += 20;
+        offset += 20;
     }
+    0
 }
 
-/// The bound address of `name` in the import address table of the image at `base`.
-unsafe fn imported(base: usize, name: &str) -> usize {
-    let saved = (IMPORT_DIR[0].load(Ordering::Relaxed) as u32, IMPORT_DIR[1].load(Ordering::Relaxed) as u32);
+unsafe fn imported_with_saved(base: usize, saved: (u32, u32), name: &str) -> usize {
     if saved != (0, 0) {
         let a = imported_from_dir(base, saved.0, saved.1, name);
         if a != 0 {
@@ -194,6 +232,12 @@ unsafe fn imported(base: usize, name: &str) -> usize {
     }
     let hdr = header_import_dir(base);
     imported_from_dir(base, hdr.0, hdr.1, name)
+}
+
+/// The bound address of `name` in the import address table of the image at `base`.
+unsafe fn imported(base: usize, name: &str) -> usize {
+    let saved = (IMPORT_DIR[0].load(Ordering::Relaxed) as u32, IMPORT_DIR[1].load(Ordering::Relaxed) as u32);
+    imported_with_saved(base, saved, name)
 }
 
 /// The base of the loaded module `name` (case-insensitive), from the PEB's load-order list.
@@ -401,4 +445,97 @@ pub fn now_ms() -> u64 {
     }
     // SAFETY: GetTickCount64's documented signature.
     unsafe { core::mem::transmute::<usize, extern "system" fn() -> u64>(f)() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{imported_from_dir, imported_with_saved};
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    fn write_u16(buf: &mut [u8], off: usize, v: u16) {
+        buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    fn write_u32(buf: &mut [u8], off: usize, v: u32) {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn write_u64(buf: &mut [u8], off: usize, v: u64) {
+        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// Builds a minimal valid PE32+ buffer of `size` bytes with DataDirectory[1] = `(hdr_rva, hdr_size)`.
+    fn make_pe(size: usize, hdr_rva: u32, hdr_size: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; size];
+        let nt = 0x80usize;
+        write_u16(&mut buf, 0, 0x5A4D); // MZ
+        write_u32(&mut buf, 0x3C, nt as u32);
+        write_u32(&mut buf, nt, 0x0000_4550); // PE\0\0
+        write_u16(&mut buf, nt + 0x18, 0x020B); // PE32+
+        write_u32(&mut buf, nt + 0x18 + 56, size as u32); // SizeOfImage
+        write_u32(&mut buf, nt + 0x18 + 0x70 + 8, hdr_rva);
+        write_u32(&mut buf, nt + 0x18 + 0x70 + 12, hdr_size);
+        buf
+    }
+
+    fn write_desc(buf: &mut [u8], off: usize, lookup: u32, dll_name: u32, iat: u32) {
+        write_u32(buf, off, lookup);
+        write_u32(buf, off + 12, dll_name);
+        write_u32(buf, off + 16, iat);
+    }
+
+    fn write_import_by_name(buf: &mut [u8], off: usize, name: &str) {
+        write_u16(buf, off, 0);
+        buf[off + 2..off + 2 + name.len()].copy_from_slice(name.as_bytes());
+        buf[off + 2 + name.len()] = 0;
+    }
+
+    #[test]
+    fn skips_missing_ilt_and_unbound_iat_slots_safely() {
+        let mut pe = make_pe(0x1000, 0x200, 80);
+        // Descriptor 0: lookup == 0 (no ILT), IAT holds a high bound address (must NOT be dereferenced as RVA!).
+        write_desc(&mut pe, 0x200, 0, 0x500, 0x300);
+        write_u64(&mut pe, 0x300, 0x7FFA_DEAD_BEEF);
+        // Descriptor 1: valid ILT, entry 0 is unbound (IAT == ILT entry), entry 1 is bound.
+        write_desc(&mut pe, 0x200 + 20, 0x320, 0x500, 0x360);
+        // Descriptor 2: null terminator.
+        write_u64(&mut pe, 0x320, 0x400); // ILT[0] -> "UnboundFn"
+        write_u64(&mut pe, 0x328, 0x420); // ILT[1] -> "BoundFn"
+        write_u64(&mut pe, 0x360, 0x400); // IAT[0] == entry (unbound!)
+        write_u64(&mut pe, 0x368, 0x7FFA_1122_3344); // IAT[1] bound
+        write_import_by_name(&mut pe, 0x400, "UnboundFn");
+        write_import_by_name(&mut pe, 0x420, "BoundFn");
+
+        let base = pe.as_ptr() as usize;
+        // SAFETY: `pe` is a valid PE32+ buffer for the duration of the test.
+        unsafe {
+            assert_eq!(imported_from_dir(base, 0x200, 80, "UnboundFn"), 0);
+            assert_eq!(imported_from_dir(base, 0x200, 80, "BoundFn"), 0x7FFA_1122_3344);
+        }
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_rvas_and_falls_back_to_header_import_dir() {
+        let mut pe = make_pe(0x1000, 0x600, 40);
+        // Saved directory at 0x200 has OOB lookup/name RVAs and an unbound target.
+        write_desc(&mut pe, 0x200, 0x0FF8, 0x500, 0x0FF8); // lookup/iat at end (only 8B -> entry 0)
+        write_u64(&mut pe, 0x0FF8, 0x0FF0); // name_rva = 0x0FF2; "GetTickCount64" (14B) exceeds 0x1000!
+        write_desc(&mut pe, 0x200 + 20, 0x2000, 0x500, 0x300); // lookup completely OOB
+
+        // Header directory at 0x600 holds the real bound import (e.g. .pcdata on Suspect Native).
+        write_desc(&mut pe, 0x600, 0x640, 0x500, 0x660);
+        write_u64(&mut pe, 0x640, 0x700);
+        write_u64(&mut pe, 0x660, 0x7FFA_5566_7788);
+        write_import_by_name(&mut pe, 0x700, "GetTickCount64");
+
+        let base = pe.as_ptr() as usize;
+        // SAFETY: `pe` is a valid PE32+ buffer for the duration of the test.
+        unsafe {
+            // OOB import directory RVA returns 0 cleanly.
+            assert_eq!(imported_from_dir(base, 0xFFF0, 40, "GetTickCount64"), 0);
+            // Saved directory misses (OOB name + OOB lookup), so imported_with_saved falls back to header dir.
+            assert_eq!(imported_with_saved(base, (0x200, 60), "GetTickCount64"), 0x7FFA_5566_7788);
+            // Zero saved dir uses header dir directly.
+            assert_eq!(imported_with_saved(base, (0, 0), "GetTickCount64"), 0x7FFA_5566_7788);
+        }
+    }
 }
