@@ -364,8 +364,9 @@ unsafe extern "system" fn icon_list(a: usize, list: *mut u32, c: usize, d: usize
     r
 }
 
-/// Loads the library and settings, and installs both hooks (from start-up).
-pub unsafe fn install(base: usize) {
+/// Loads the library and settings, and installs all glyph hooks (from start-up).
+/// Returns whether `UI_FIND_CALL` (`0x01A3_00B0`) was redirected.
+pub unsafe fn install(base: usize) -> bool {
     let mut st = State {
         cfg: Config::parse("").0,
         ini_stamp: 0,
@@ -425,6 +426,7 @@ pub unsafe fn install(base: usize) {
         ok(f),
         ok(g.is_ok())
     ));
+    a
 }
 
 fn ok(b: bool) -> &'static str {

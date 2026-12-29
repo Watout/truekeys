@@ -115,12 +115,7 @@ fn find_game_dir() -> Vec<u16> {
     };
     #[cfg(feature = "larp-game-dir")]
     if let Some(d) = larp_game_dir() {
-        // A recorded path by itself is not an installation. Never make
-        // an empty or stale directory the first fallback for new files.
-        let attr = win::GET_FILE_ATTRIBUTES_EX_W.get();
-        if exists(attr, &d, "truekeys.ini") || exists(attr, &d, "input_icons_truekeys.gfx") {
-            add(d);
-        }
+        add(d);
     }
     let own = own_base();
     for f in [win::GET_MODULE_FILE_NAME_W.get(), SYS_GET_MODULE_FILE_NAME_W.get()] {
@@ -168,23 +163,73 @@ fn find_game_dir() -> Vec<u16> {
     cands.into_iter().next().unwrap_or_default()
 }
 
-/// LMB 0.9.0 direct launch uses the explicit folder, then a UTF-8
-/// record beside the executable. Leave ambiguous paths to ordinary discovery.
+/// Native-host game directory environment variables, in priority order.
+#[cfg(any(feature = "larp-game-dir", test))]
+const LARP_GAME_DIR_ENVS: [&str; 5] = [
+    "LARP_GAME_DIR",
+    "SUSPECT_NATIVE_GAME_DIR",
+    "DARNER_GAME_DIR",
+    "SUSPECT_NATIVE_HOME",
+    "DARNER_HOME",
+];
+
+/// Fallback UTF-8 directory record files beside the process executable, in priority order.
+#[cfg(any(feature = "larp-game-dir", test))]
+const LARP_GAME_DIR_RECORDS: [&str; 2] = ["larp-game-dir.txt", "native-vi-game-dir.txt"];
+
+/// Native direct-launch hosts (LMB 0.9.x, Suspect / Darner Native) use explicit folder variables,
+/// then a UTF-8 record beside the executable. Each candidate must pass strict validation and hold
+/// a truekeys marker (`truekeys.ini` or `input_icons_truekeys.gfx`).
 #[cfg(feature = "larp-game-dir")]
 fn larp_game_dir() -> Option<Vec<u16>> {
     let exe = module_dir(SYS_GET_MODULE_FILE_NAME_W.get(), 0);
-    larp_folder(env_var("LARP_GAME_DIR"), |name| {
-        if exe.is_empty() || !exists(win::GET_FILE_ATTRIBUTES_EX_W.get(), &exe, name) {
-            return None;
+    let attr = win::GET_FILE_ATTRIBUTES_EX_W.get();
+    resolve_larp_game_dir(
+        env_var,
+        |name| {
+            if exe.is_empty() || !exists(attr, &exe, name) {
+                return None;
+            }
+            Some(read_file(&WidePath::join(&[&exe], name), 128 * 1024).unwrap_or_default())
+        },
+        |d| exists(attr, d, "truekeys.ini") || exists(attr, d, "input_icons_truekeys.gfx"),
+    )
+}
+
+#[cfg(any(feature = "larp-game-dir", test))]
+fn resolve_larp_game_dir(
+    mut env: impl FnMut(&str) -> Option<Vec<u16>>,
+    mut record: impl FnMut(&str) -> Option<Vec<u8>>,
+    mut has_marker: impl FnMut(&[u16]) -> bool,
+) -> Option<Vec<u16>> {
+    for name in LARP_GAME_DIR_ENVS {
+        if let Some(raw) = env(name).filter(|s| !s.is_empty()) {
+            if let Some(dir) = larp_folder(Some(raw), |_| None) {
+                if has_marker(&dir) {
+                    return Some(dir);
+                }
+            }
         }
-        Some(read_file(&WidePath::join(&[&exe], name), 128 * 1024).unwrap_or_default())
-    })
+    }
+    for name in LARP_GAME_DIR_RECORDS {
+        if let Some(bytes) = record(name) {
+            if let Some(dir) = larp_folder(None, |n| (n == name).then(|| bytes.clone())) {
+                if has_marker(&dir) {
+                    return Some(dir);
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(any(feature = "larp-game-dir", test))]
 fn larp_folder(env: Option<Vec<u16>>, mut record: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Vec<u16>> {
     let mut dir = match env.filter(|s| !s.is_empty()) {
-        Some(dir) => dir,
+        Some(dir) => {
+            alloc::string::String::from_utf16(&dir).ok()?;
+            dir
+        }
         None => {
             let bytes = record("larp-game-dir.txt").or_else(|| record("native-vi-game-dir.txt"))?;
             core::str::from_utf8(&bytes).ok()?.trim_end_matches(['\r', '\n']).encode_utf16().collect()
@@ -212,6 +257,77 @@ fn lmb_paths_require_an_absolute_drive_and_follow_host_precedence() {
     for bad in [b"".as_slice(), b"relative", b"C:relative", b"C:/game\0wrong", b"C:/game\xff"] {
         assert!(larp_folder(None, |_| Some(bad.to_vec())).is_none());
     }
+    // Unpaired UTF-16 surrogate in env var is rejected.
+    let mut bad_utf16 = wide(r"C:\Game\");
+    bad_utf16.push(0xD800);
+    assert!(larp_folder(Some(bad_utf16), |_| None).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn native_game_dir_follows_env_and_record_precedence_and_requires_markers() {
+    let wide = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+    // Exact precedence: LARP_GAME_DIR > SUSPECT_NATIVE_GAME_DIR > DARNER_GAME_DIR
+    // > SUSPECT_NATIVE_HOME > DARNER_HOME > larp-game-dir.txt > native-vi-game-dir.txt
+    let all_envs = [
+        ("LARP_GAME_DIR", r"C:\Larp"),
+        ("SUSPECT_NATIVE_GAME_DIR", r"D:\SuspectGame"),
+        ("DARNER_GAME_DIR", r"E:\DarnerGame"),
+        ("SUSPECT_NATIVE_HOME", r"F:\SuspectHome"),
+        ("DARNER_HOME", r"G:\DarnerHome"),
+    ];
+    let all_records = [
+        ("larp-game-dir.txt", "H:\\FromLarpTxt\r\n".as_bytes()),
+        ("native-vi-game-dir.txt", "I:/FromNativeTxt/\n".as_bytes()),
+    ];
+    let expected = [
+        r"C:\Larp\",
+        r"D:\SuspectGame\",
+        r"E:\DarnerGame\",
+        r"F:\SuspectHome\",
+        r"G:\DarnerHome\",
+        r"H:\FromLarpTxt\",
+        "I:/FromNativeTxt/",
+    ];
+    for (idx, want) in expected.iter().enumerate() {
+        let got = resolve_larp_game_dir(
+            |name| all_envs.iter().find(|&&(k, _)| k == name).map(|&(_, v)| wide(v)),
+            |name| all_records.iter().find(|&&(k, _)| k == name).map(|&(_, v)| v.to_vec()),
+            |dir| dir == wide(want),
+        );
+        assert_eq!(got, Some(wide(want)), "rank {idx} ({want})");
+    }
+    // Invalid higher-priority entries fall through to the next valid marked entry.
+    let got = resolve_larp_game_dir(
+        |name| match name {
+            "LARP_GAME_DIR" => Some(wide("relative\\path")),
+            "SUSPECT_NATIVE_GAME_DIR" => Some(wide("C:\\NoNull\0Bad")),
+            "DARNER_GAME_DIR" => Some(wide(r"D:\ValidNoMarker")),
+            "SUSPECT_NATIVE_HOME" => Some(wide(r"E:\ValidMarked")),
+            _ => panic!("should stop once a valid marked directory is found"),
+        },
+        |_| panic!("records should not be read when an env var matched"),
+        |dir| dir == wide(r"E:\ValidMarked\"),
+    );
+    assert_eq!(got, Some(wide(r"E:\ValidMarked\")));
+    // Invalid larp-game-dir.txt falls through to native-vi-game-dir.txt.
+    let got = resolve_larp_game_dir(
+        |_| None,
+        |name| match name {
+            "larp-game-dir.txt" => Some(b"C:/bad\xffutf8".to_vec()),
+            "native-vi-game-dir.txt" => Some(b"E:\\NativeGame\r\n".to_vec()),
+            _ => None,
+        },
+        |dir| dir == wide(r"E:\NativeGame\"),
+    );
+    assert_eq!(got, Some(wide(r"E:\NativeGame\")));
+    // None with marker -> None.
+    let got = resolve_larp_game_dir(
+        |name| all_envs.iter().find(|&&(k, _)| k == name).map(|&(_, v)| wide(v)),
+        |name| all_records.iter().find(|&&(k, _)| k == name).map(|&(_, v)| v.to_vec()),
+        |_| false,
+    );
+    assert_eq!(got, None);
 }
 
 trait WideEq {

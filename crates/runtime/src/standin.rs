@@ -83,18 +83,36 @@ mod exports {
 }
 
 /// Whether this copy is the one to start truekeys: the PengVIn build on PengVIn, the other one
-/// elsewhere (and on PengVIn when it is the only one there).
+/// elsewhere (and on PengVIn when it is the only one there). Under `asi`, yield if the FidelityFX
+/// stand-in DLL is already loaded as truekeys (avoiding double-start on classic hosts).
 unsafe fn ours_to_start() -> bool {
-    if cfg!(feature = "asi") {
-        return true;
+    #[cfg(feature = "asi")]
+    {
+        return !is_truekeys(GetModuleHandleW(STANDIN_SLOT.as_ptr()) as usize);
     }
-    let native = truekeys_host::native::detect();
-    if cfg!(feature = "pengvin") {
-        return native;
+    #[cfg(not(feature = "asi"))]
+    {
+        let native = truekeys_host::native::detect();
+        if cfg!(feature = "pengvin") {
+            return native;
+        }
+        !native || !is_truekeys(GetModuleHandleW(PENGVIN_SLOT.as_ptr()) as usize)
     }
-    !native || !is_truekeys(GetModuleHandleW(PENGVIN_SLOT.as_ptr()) as usize)
 }
 
+#[cfg(feature = "asi")]
+const STANDIN_SLOT: [u16; 31] = {
+    let name = b"amd_fidelityfx_loader_xbox.dll\0";
+    let mut wide = [0u16; 31];
+    let mut i = 0;
+    while i < name.len() {
+        wide[i] = name[i] as u16;
+        i += 1;
+    }
+    wide
+};
+
+#[cfg(not(feature = "asi"))]
 const PENGVIN_SLOT: [u16; 19] = {
     let name = b"vcruntime140_1.dll\0";
     let mut wide = [0u16; 19];
@@ -152,7 +170,7 @@ pub extern "system" fn truekeys_dll_main(_module: *mut c_void, reason: u32, _res
                     let nt = base + ((base + 0x3C) as *const u32).read_unaligned() as usize;
                     let size = ((nt + 0x18 + 56) as *const u32).read_unaligned();
                     let header_imp_rva = ((nt + 0x18 + 0x70 + 8) as *const u32).read_unaligned();
-                    if size > BUILD_IMAGE_SIZE && header_imp_rva != 0 {
+                    if header_imp_rva != 0 && (size > BUILD_IMAGE_SIZE || header_imp_rva != BUILD_IMPORT_DIR[0]) {
                         [0, 0]
                     } else {
                         BUILD_IMPORT_DIR

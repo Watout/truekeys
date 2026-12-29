@@ -53,6 +53,17 @@ const DIGITAL_JUMPS: [u32; 2] = [0x0223_DA40, 0x04AC_D9D5];
 /// the actions the keys drive.
 const HOLD_WATCH_CALL: u32 = 0x04FA_545A;
 
+const UPDATE_PAD: u32 = 0x007A_4150;
+const UPDATE_PAD_PROLOGUE: [u8; 19] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x81, 0xEC, 0xF8, 0x00, 0x00, 0x00,
+];
+const READ_KEYBOARDS: u32 = 0x043A_1C30;
+const READ_KEYBOARDS_PROLOGUE: [u8; 19] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x81, 0xEC, 0x48, 0x0C, 0x00, 0x00,
+];
+
 const WRITE_BUTTON: u32 = 0x0439_EEB0;
 const WRITE_TRIGGER: u32 = 0x0439_EEF0;
 const WRITE_LEFT_STICK: u32 = 0x001F_EC90;
@@ -691,8 +702,8 @@ fn f(a: &AtomicU32) -> f32 {
     f32::from_bits(a.load(Ordering::Relaxed))
 }
 
-unsafe extern "system" fn write_button(device: *mut u8, index: u32, raw: u32) {
-    let base = BASE.load(Ordering::Relaxed);
+#[inline(always)]
+fn button_raw(index: u32, raw: u32) -> u32 {
     let held = index < 32 && HELD.load(Ordering::Relaxed) & (1 << index) != 0;
     let suppressed = index < 32
         && (SUPPRESS.load(Ordering::Relaxed) & (1 << index) != 0
@@ -701,18 +712,64 @@ unsafe extern "system" fn write_button(device: *mut u8, index: u32, raw: u32) {
         host_pad_seen();
     }
     let raw = if suppressed || host_pad_dropped() { 0 } else { raw };
+    if held { 1 } else { raw }
+}
+
+#[inline(always)]
+fn trigger_val(raw: f32, add: f32) -> f32 {
+    if raw > HOST_PAD_FAR {
+        host_pad_seen();
+    }
+    let raw = if host_pad_dropped() { 0.0 } else { raw };
+    if add > raw { add } else { raw }
+}
+
+#[inline(always)]
+fn left_stick_val(x: f32, y: f32) -> (f32, f32) {
+    if x.abs() > HOST_PAD_FAR || y.abs() > HOST_PAD_FAR {
+        host_pad_seen();
+    }
+    // `pad:` stick values go in as they are: + down (pad:LS_UP leans a bike forward; tried in game).
+    if STICK.load(Ordering::Relaxed) != 0 {
+        (f(&LX), f(&LY))
+    } else if host_pad_dropped() {
+        (0.0, 0.0)
+    } else {
+        (x, y)
+    }
+}
+
+#[inline(always)]
+fn right_stick_val(x: f32, y: f32) -> (f32, f32) {
+    let hook = FRAME_HOOK.load(Ordering::Acquire);
+    let now = host::sys::now_us();
+    if hook != 0 && !input_driven(now) {
+        PAD_STEP_US.store(now, Ordering::Relaxed);
+        PAD_STEPS.fetch_add(1, Ordering::Relaxed);
+        run_step(hook);
+    }
+    if x.abs() > HOST_PAD_FAR || y.abs() > HOST_PAD_FAR {
+        host_pad_seen();
+    }
+    if RSTICK.load(Ordering::Relaxed) != 0 {
+        (f(&RX), f(&RY))
+    } else if host_pad_dropped() {
+        (0.0, 0.0)
+    } else {
+        (x, y)
+    }
+}
+
+unsafe extern "system" fn write_button(device: *mut u8, index: u32, raw: u32) {
+    let base = BASE.load(Ordering::Relaxed);
     let w: unsafe extern "system" fn(*mut u8, u32, u32) = core::mem::transmute(base + WRITE_BUTTON as usize);
-    w(device, index, if held { 1 } else { raw });
+    w(device, index, button_raw(index, raw));
 }
 
 unsafe fn trigger(device: *mut u8, axis: u32, raw: f32, dz: f32, limit: f32, add: f32) {
     let base = BASE.load(Ordering::Relaxed);
     let w: unsafe extern "system" fn(*mut u8, u32, f32, f32, f32) = core::mem::transmute(base + WRITE_TRIGGER as usize);
-    if raw > HOST_PAD_FAR {
-        host_pad_seen();
-    }
-    let raw = if host_pad_dropped() { 0.0 } else { raw };
-    w(device, axis, if add > raw { add } else { raw }, dz, limit);
+    w(device, axis, trigger_val(raw, add), dz, limit);
 }
 
 unsafe extern "system" fn write_left_trigger(device: *mut u8, axis: u32, raw: f32, dz: f32, limit: f32) {
@@ -725,19 +782,73 @@ unsafe extern "system" fn write_right_trigger(device: *mut u8, axis: u32, raw: f
 
 unsafe extern "system" fn write_left_stick(device: *mut u8, x: f32, y: f32) {
     let base = BASE.load(Ordering::Relaxed);
-    if x.abs() > HOST_PAD_FAR || y.abs() > HOST_PAD_FAR {
-        host_pad_seen();
-    }
-    // `pad:` stick values go in as they are: + down (pad:LS_UP leans a bike forward; tried in game).
-    let (x, y) = if STICK.load(Ordering::Relaxed) != 0 {
-        (f(&LX), f(&LY))
-    } else if host_pad_dropped() {
-        (0.0, 0.0)
-    } else {
-        (x, y)
-    };
+    let (x, y) = left_stick_val(x, y);
     let w: unsafe extern "system" fn(*mut u8, f32, f32) = core::mem::transmute(base + WRITE_LEFT_STICK as usize);
     w(device, x, y);
+}
+
+// Entry-detour trampolines and wrappers for Hustler / Darner Native (where update_pad itself is
+// replaced by the host, so the 18 call sites inside update_pad are bypassed).
+static ORIG_WRITE_BUTTON: AtomicUsize = AtomicUsize::new(0);
+static ORIG_WRITE_TRIGGER: AtomicUsize = AtomicUsize::new(0);
+static ORIG_WRITE_LEFT_STICK: AtomicUsize = AtomicUsize::new(0);
+static ORIG_WRITE_RIGHT_STICK: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn write_button_entry(device: *mut u8, index: u32, raw: u32) {
+    let orig = ORIG_WRITE_BUTTON.load(Ordering::Acquire);
+    if orig == 0 {
+        return;
+    }
+    let w: unsafe extern "system" fn(*mut u8, u32, u32) = core::mem::transmute(orig);
+    w(device, index, button_raw(index, raw));
+}
+
+unsafe extern "system" fn write_trigger_entry(device: *mut u8, axis: u32, raw: f32, dz: f32, limit: f32) {
+    let orig = ORIG_WRITE_TRIGGER.load(Ordering::Acquire);
+    if orig == 0 {
+        return;
+    }
+    let add = match axis {
+        0 => f(&LT),
+        1 => f(&RT),
+        _ => 0.0,
+    };
+    let w: unsafe extern "system" fn(*mut u8, u32, f32, f32, f32) = core::mem::transmute(orig);
+    w(device, axis, trigger_val(raw, add), dz, limit);
+}
+
+unsafe extern "system" fn write_left_stick_entry(device: *mut u8, x: f32, y: f32) {
+    let orig = ORIG_WRITE_LEFT_STICK.load(Ordering::Acquire);
+    if orig == 0 {
+        return;
+    }
+    let (x, y) = left_stick_val(x, y);
+    let w: unsafe extern "system" fn(*mut u8, f32, f32) = core::mem::transmute(orig);
+    w(device, x, y);
+}
+
+unsafe extern "system" fn write_right_stick_entry(device: *mut u8, x: f32, y: f32) {
+    let orig = ORIG_WRITE_RIGHT_STICK.load(Ordering::Acquire);
+    if orig == 0 {
+        return;
+    }
+    let (x, y) = right_stick_val(x, y);
+    let w: unsafe extern "system" fn(*mut u8, f32, f32) = core::mem::transmute(orig);
+    w(device, x, y);
+}
+
+// Chained Hustler read_keyboards() for VODKA_NATIVE_CONTROLLER_ONLY: runs Hustler's original
+// stub, then restores live non-mouse virtual-key states while the game window is focused.
+static ORIG_READ_KEYBOARDS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn read_keyboards_restore() {
+    let orig = ORIG_READ_KEYBOARDS.load(Ordering::Acquire);
+    if orig != 0 {
+        let f: unsafe extern "system" fn() = core::mem::transmute(orig);
+        f();
+    }
+    let focused = host::os::focused_window().is_some();
+    host::keys::write_current_keys(|vk| focused && host::os::async_key_down(i32::from(vk)));
 }
 
 /// The mod's per-frame step. It runs right after the game's input update ([`input_update`]): once
@@ -856,24 +967,8 @@ pub fn set_right_stick(stick: Option<(f32, f32)>) {
 }
 
 unsafe extern "system" fn write_right_stick(device: *mut u8, x: f32, y: f32) {
-    let hook = FRAME_HOOK.load(Ordering::Acquire);
-    let now = host::sys::now_us();
-    if hook != 0 && !input_driven(now) {
-        PAD_STEP_US.store(now, Ordering::Relaxed);
-        PAD_STEPS.fetch_add(1, Ordering::Relaxed);
-        run_step(hook);
-    }
     let base = BASE.load(Ordering::Relaxed);
-    if x.abs() > HOST_PAD_FAR || y.abs() > HOST_PAD_FAR {
-        host_pad_seen();
-    }
-    let (x, y) = if RSTICK.load(Ordering::Relaxed) != 0 {
-        (f(&RX), f(&RY))
-    } else if host_pad_dropped() {
-        (0.0, 0.0)
-    } else {
-        (x, y)
-    };
+    let (x, y) = right_stick_val(x, y);
     let w: unsafe extern "system" fn(*mut u8, f32, f32) = core::mem::transmute(base + WRITE_RIGHT_STICK as usize);
     w(device, x, y);
 }
@@ -1046,13 +1141,137 @@ unsafe fn install_nitrous(base: usize, size: usize) -> Result<(), String> {
     status(redirect_with_tail_jumps(base, size, &sites, &[]))
 }
 
+fn format_hex16(bytes: &[u8]) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::new();
+    for (i, b) in bytes.iter().take(16).enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Whether Hustler (`hustler_game.dll`) or Darner (`suspect_native.dll`) replaced `update_pad`.
+unsafe fn native_replaced_update_pad(base: usize, size: usize) -> bool {
+    let has_host = host::os::find_module("hustler_game.dll").is_some()
+        || host::os::find_module("suspect_native.dll").is_some();
+    if !has_host || UPDATE_PAD as usize + UPDATE_PAD_PROLOGUE.len() > size {
+        return false;
+    }
+    let bytes = core::slice::from_raw_parts((base + UPDATE_PAD as usize) as *const u8, UPDATE_PAD_PROLOGUE.len());
+    bytes != UPDATE_PAD_PROLOGUE && (bytes[0] == 0xE9 || (bytes[0] == 0xFF && bytes[1] == 0x25))
+}
+
+/// Installs all 4 pad writer entry detours in two phases:
+/// 1. Pre-check all 4 prologues and prepare all 4 trampolines (zero entry writes on any failure;
+///    uncommitted trampolines are freed automatically on drop).
+/// 2. Publish all 4 trampoline addresses with `Release` ordering BEFORE patching any entry.
+/// 3. Commit all 4 entry patches.
+unsafe fn install_pad_entry_detours(base: usize, size: usize) -> Result<(), String> {
+    let targets: [(u32, usize, &AtomicUsize); 4] = [
+        (WRITE_BUTTON, write_button_entry as *const () as usize, &ORIG_WRITE_BUTTON),
+        (WRITE_TRIGGER, write_trigger_entry as *const () as usize, &ORIG_WRITE_TRIGGER),
+        (WRITE_LEFT_STICK, write_left_stick_entry as *const () as usize, &ORIG_WRITE_LEFT_STICK),
+        (WRITE_RIGHT_STICK, write_right_stick_entry as *const () as usize, &ORIG_WRITE_RIGHT_STICK),
+    ];
+    let mut lens = [0usize; 4];
+    for (i, &(rva, _, _)) in targets.iter().enumerate() {
+        if rva as usize + 32 > size {
+            return Err(alloc::format!(
+                "pad entry detour precheck failed: {:#x} outside image (size {size:#x})",
+                0x1_4000_0000u64 + u64::from(rva)
+            ));
+        }
+        let slice = core::slice::from_raw_parts((base + rva as usize) as *const u8, 32);
+        let Some(len) = host::hook::safe_prologue_len(slice, 5) else {
+            return Err(alloc::format!(
+                "pad entry detour precheck failed: {:#x} unsupported prologue [{}]",
+                0x1_4000_0000u64 + u64::from(rva),
+                format_hex16(slice)
+            ));
+        };
+        lens[i] = len;
+    }
+    let mut prepared: alloc::vec::Vec<(u32, &AtomicUsize, host::hook::PreparedDetour)> =
+        alloc::vec::Vec::with_capacity(targets.len());
+    for (&(rva, wrapper, slot), len) in targets.iter().zip(lens) {
+        let Some(detour) = host::hook::prepare_entry_detour(base, rva, len, wrapper) else {
+            return Err(alloc::format!(
+                "pad entry detour prepare failed at {:#x} (prologue {len}B)",
+                0x1_4000_0000u64 + u64::from(rva)
+            ));
+        };
+        prepared.push((rva, slot, detour));
+    }
+    // Publish every trampoline address with Release ordering before any entry is patched.
+    for &(_, slot, ref detour) in &prepared {
+        slot.store(detour.trampoline(), Ordering::Release);
+    }
+    let mut committed = 0usize;
+    for (rva, slot, detour) in prepared {
+        if host::hook::commit_entry_detour(detour).is_none() {
+            slot.store(0, Ordering::Release);
+            for &(_, _, later_slot) in &targets[committed + 1..] {
+                later_slot.store(0, Ordering::Release);
+            }
+            return Err(alloc::format!(
+                "pad entry detour commit failed at {:#x}",
+                0x1_4000_0000u64 + u64::from(rva)
+            ));
+        }
+        committed += 1;
+    }
+    Ok(())
+}
+
+/// Under Hustler + `VODKA_NATIVE_CONTROLLER_ONLY`, chains `READ_KEYBOARDS` (`0x043A_1C30`) so
+/// truekeys restores live non-mouse key states into the game's keyboard table when focused.
+unsafe fn install_keyboard_restore(base: usize, size: usize, notes: &mut alloc::vec::Vec<String>) {
+    if host::os::find_module("hustler_game.dll").is_none() || !crate::vodka::controller_only_env() {
+        return;
+    }
+    if READ_KEYBOARDS as usize + READ_KEYBOARDS_PROLOGUE.len() > size {
+        return;
+    }
+    let at = base + READ_KEYBOARDS as usize;
+    let bytes = core::slice::from_raw_parts(at as *const u8, READ_KEYBOARDS_PROLOGUE.len());
+    if bytes == READ_KEYBOARDS_PROLOGUE || bytes[0] != 0xE9 {
+        return;
+    }
+    let rel = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    let mut target = (at as i64 + 5 + i64::from(rel)) as usize;
+    let mut relay = [0u8; 14];
+    if host::os::read_memory(target, &mut relay) && relay[..6] == [0xFF, 0x25, 0, 0, 0, 0] {
+        target = u64::from_le_bytes(relay[6..14].try_into().unwrap()) as usize;
+    }
+    let replacement = read_keyboards_restore as *const () as usize;
+    if target == replacement {
+        return;
+    }
+    let Some(dest) = host::hook::reach(base, at, replacement) else {
+        notes.push(String::from("keyboard restore hook: replacement out of reach and no jump stub available"));
+        return;
+    };
+    ORIG_READ_KEYBOARDS.store(target, Ordering::Release);
+    if host::hooks::write_branch(at, dest, 0xE9) {
+        notes.push(alloc::format!(
+            "keyboard restore hook: enabled for VODKA_NATIVE_CONTROLLER_ONLY (chained {target:#x})"
+        ));
+    } else {
+        ORIG_READ_KEYBOARDS.store(0, Ordering::Release);
+        notes.push(String::from("keyboard restore hook: could not write branch at 0x1443a1c30"));
+    }
+}
+
 /// Installs the hook groups independently; reports failures in `notes`.
 pub fn install(base: usize, size: usize, notes: &mut alloc::vec::Vec<String>) -> Installed {
     BASE.store(base, Ordering::Release);
     publish(&[]);
     let mut done = Installed::default();
     // SAFETY: base..base+size is the mapped supported image; every site is checked byte for byte
-    // against its stock `call rel32` / `jmp rel32` before anything is written.
+    // against its stock `call rel32` / `jmp rel32` (or whitelisted prologue) before anything is written.
     unsafe {
         match status(redirect_with_tail_jumps(base, size, &row_sites(), &[])) {
             Ok(()) => done.rows = true,
@@ -1063,10 +1282,21 @@ pub fn install(base: usize, size: usize, notes: &mut alloc::vec::Vec<String>) ->
             Ok(()) => done.digital = true,
             Err(e) => notes.push(alloc::format!("pressed-bit hooks: {e}")),
         }
-        match status(redirect_with_tail_jumps(base, size, &pad_sites(), &[])) {
-            Ok(()) => done.pad = true,
-            Err(e) => notes.push(alloc::format!("pad hooks (pad: targets, menu hold): {e}")),
+        if native_replaced_update_pad(base, size) {
+            match install_pad_entry_detours(base, size) {
+                Ok(()) => {
+                    done.pad = true;
+                    notes.push(String::from("pad hooks: installed via entry detours (native host replaced update_pad)"));
+                }
+                Err(e) => notes.push(alloc::format!("pad hooks (entry detours): {e}")),
+            }
+        } else {
+            match status(redirect_with_tail_jumps(base, size, &pad_sites(), &[])) {
+                Ok(()) => done.pad = true,
+                Err(e) => notes.push(alloc::format!("pad hooks (pad: targets, menu hold): {e}")),
+            }
         }
+        install_keyboard_restore(base, size, notes);
         if let Err(e) = install_nitrous(base, size) {
             notes.push(alloc::format!("vehicle boost hooks: {e}"));
         } else {

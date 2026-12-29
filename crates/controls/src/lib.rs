@@ -187,6 +187,11 @@ mod numpad_tests {
 }
 
 #[cfg(not(test))]
+pub fn vodka_early_disable() {
+    vodka::early_disable();
+}
+
+#[cfg(not(test))]
 pub use game::*;
 
 #[cfg(not(test))]
