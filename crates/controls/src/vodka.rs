@@ -45,6 +45,17 @@ fn fits(text: &str) -> bool {
     text.len() <= MAX_BINDINGS
 }
 
+fn is_absolute_dir(d: &&[u16]) -> bool {
+    let Ok(s) = String::from_utf16(d) else { return false };
+    let b = s.as_bytes();
+    b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && matches!(b[2], b'\\' | b'/')
+        && !s[3..].contains([':', '\0'])
+        && !s[3..].split(['\\', '/']).any(|part| part.ends_with(['.', ' ']))
+}
+
 /// Where VODKA looks for its bindings file without `LARP_MNK_BINDINGS`, in its order (its
 /// `resolve_bindings_path`): the folder above a `bin` one, its exe's folder, then `larp` in its data
 /// folder. Empty when the host's exe isn't VODKA's: another host's file is left alone.
@@ -64,15 +75,27 @@ pub fn own_files(exe: &[u16], data: Option<&[u16]>) -> Vec<Vec<u16>> {
     }
     out.push(file(dir, "\\bindings.ini"));
     // Do not infer a writable data file relative to the launcher's working directory.
-    let absolute = |d: &&[u16]| {
-        let Ok(s) = String::from_utf16(d) else { return false };
-        let b = s.as_bytes();
-        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
-            && !s[3..].contains([':', '\0']) && !s[3..].split(['\\', '/']).any(|part| part.ends_with(['.', ' ']))
-    };
-    if let Some(d) = data.filter(absolute) {
+    if let Some(d) = data.filter(is_absolute_dir) {
         let end = d.iter().rposition(|c| !sep(c)).map_or(0, |i| i + 1);
         out.push(file(&d[..end], "\\larp\\bindings.ini"));
+    }
+    out
+}
+
+/// Where VODKA Continued Native (Hustler) looks for its bindings file when `LARP_MNK_BINDINGS`
+/// is unset: `VODKA_NATIVE_INSTALL_DIR\bindings.ini`, then `LARP_DATA_DIR`/`LOCALAPPDATA` `\larp\bindings.ini`.
+pub fn native_files(install_dir: Option<&[u16]>, data: Option<&[u16]>) -> Vec<Vec<u16>> {
+    let sep = |c: &u16| *c == u16::from(b'\\') || *c == u16::from(b'/');
+    let file = |dir: &[u16], tail: &str| {
+        let end = dir.iter().rposition(|c| !sep(c)).map_or(0, |i| i + 1);
+        dir[..end].iter().copied().chain(tail.encode_utf16()).collect::<Vec<u16>>()
+    };
+    let mut out = Vec::new();
+    if let Some(d) = install_dir.filter(is_absolute_dir) {
+        out.push(file(d, "\\bindings.ini"));
+    }
+    if let Some(d) = data.filter(is_absolute_dir) {
+        out.push(file(d, "\\larp\\bindings.ini"));
     }
     out
 }
@@ -97,8 +120,72 @@ fn stock_bindings(text: &str) -> bool {
     aim && controls
 }
 
-fn disabled(mnk: Option<&str>, mousse: Option<&str>) -> bool {
-    mnk.and_then(flag) == Some(false) || matches!(mousse, Some("keys" | "pad"))
+fn disabled(mnk: Option<&str>, mousse: Option<&str>, controller_only: Option<&str>) -> bool {
+    mnk.and_then(flag) == Some(false)
+        || matches!(mousse, Some("keys" | "pad"))
+        || controller_only.and_then(flag) == Some(true)
+}
+
+/// Whether `VODKA_NATIVE_CONTROLLER_ONLY` is enabled in the process environment.
+#[cfg(not(test))]
+pub fn controller_only_env() -> bool {
+    host::sys::env_var("VODKA_NATIVE_CONTROLLER_ONLY")
+        .and_then(|v| String::from_utf16(&v).ok())
+        .and_then(|s| flag(&s))
+        == Some(true)
+}
+
+/// Parses only `[options]` -> `vodka` from `truekeys.ini` text.
+fn ini_vodka_on(text: &str) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut in_options = false;
+    let mut on = false;
+    for raw in text.lines() {
+        let line = match raw.find('#') {
+            Some(i) => &raw[..i],
+            None => raw,
+        }
+        .trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(h) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            let name = h.split(':').next().unwrap_or("").trim();
+            in_options = name == "options";
+            continue;
+        }
+        if !in_options {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("vodka") {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "on" => on = true,
+                    "off" => on = false,
+                    _ => {}
+                }
+            }
+        }
+    }
+    on
+}
+
+/// Early VODKA disable for `asi` start-up (before Vodka Continued Native reads `bindings.ini`):
+/// reads `truekeys.ini` from the game folder and, only if `[options] vodka = on`, runs
+/// `vodka::check(true)` immediately without spawning threads or loading libraries.
+#[cfg(not(test))]
+pub fn early_disable() {
+    let Some(bytes) = host::fs::read("truekeys.ini", 1 << 20) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    if !ini_vodka_on(&text) {
+        return;
+    }
+    let (_, line) = check(true);
+    if !line.is_empty() {
+        host::log::line(format_args!("vodka (early): {line}"));
+    }
 }
 
 /// Fall through only on a confirmed missing file. An inaccessible higher
@@ -134,14 +221,24 @@ pub enum Found {
 #[cfg(not(test))]
 pub fn check(vodka: bool) -> (Found, String) {
     let env = |k| host::sys::env_var(k).and_then(|v| String::from_utf16(&v).ok());
-    if disabled(env("LARP_MNK").as_deref(), env("VODKA_MOUSSE_INPUT").as_deref()) {
+    if disabled(
+        env("LARP_MNK").as_deref(),
+        env("VODKA_MOUSSE_INPUT").as_deref(),
+        env("VODKA_NATIVE_CONTROLLER_ONLY").as_deref(),
+    ) {
         return (Found::NoFile, String::from("VODKA: stock keyboard mode is disabled by the host"));
     }
     let given = host::sys::env_var("LARP_MNK_BINDINGS").filter(|v| !v.is_empty());
     let direct = given.is_none();
     let own = || {
         let data = host::sys::env_var("LARP_DATA_DIR").or_else(|| host::sys::env_var("LOCALAPPDATA"));
-        first_file(own_files(&host::sys::process_exe(), data.as_deref()), |f| {
+        let mut files = own_files(&host::sys::process_exe(), data.as_deref());
+        // SAFETY: checks whether Hustler's module is loaded without loading any DLL.
+        if files.is_empty() && unsafe { host::os::find_module("hustler_game.dll") }.is_some() {
+            let install_dir = host::sys::env_var("VODKA_NATIVE_INSTALL_DIR");
+            files = native_files(install_dir.as_deref(), data.as_deref());
+        }
+        first_file(files, |f| {
             host::sys::regular_file(&host::sys::WidePath::from_units(f))
         })
     };
@@ -286,10 +383,50 @@ mod tests {
         for bad in ["", "Enabled = 1", "NativeAim = 1", "NativeAim = 1\nNativeActions = 1\nEnabled = ?"] {
             assert!(!stock_bindings(bad));
         }
-        assert!(disabled(Some("off"), None));
-        assert!(disabled(None, Some("keys")));
-        assert!(disabled(None, Some("pad")));
-        assert!(!disabled(None, None));
+        assert!(disabled(Some("off"), None, None));
+        assert!(disabled(None, Some("keys"), None));
+        assert!(disabled(None, Some("pad"), None));
+        assert!(disabled(None, None, Some("1")));
+        assert!(disabled(None, None, Some("true")));
+        assert!(disabled(None, None, Some("on")));
+        assert!(disabled(None, None, Some("yes")));
+        assert!(!disabled(None, None, Some("0")));
+        assert!(!disabled(None, None, Some("false")));
+        assert!(!disabled(None, None, Some("invalid")));
+        assert!(!disabled(None, None, None));
+    }
+
+    #[test]
+    fn native_vodka_files_use_install_dir_then_data_dir_with_strict_paths() {
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let files = |install: Option<&str>, data: Option<&str>| {
+            native_files(install.map(w).as_deref(), data.map(w).as_deref())
+                .iter()
+                .map(|f| String::from_utf16(f).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            files(Some(r"D:\VodkaNative\"), Some(r"C:\Local")),
+            [r"D:\VodkaNative\bindings.ini", r"C:\Local\larp\bindings.ini"]
+        );
+        assert_eq!(files(None, Some(r"C:\Local\")), [r"C:\Local\larp\bindings.ini"]);
+        assert_eq!(files(Some("E:/Vodka"), None), ["E:/Vodka\\bindings.ini"]);
+        for bad in ["", "relative", r"C:relative", r"C:\Bad\..\Path", r"\\server\share"] {
+            assert!(files(Some(bad), Some(bad)).is_empty(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn early_ini_parser_reads_only_options_vodka_flag() {
+        assert!(ini_vodka_on("[options]\nvodka = on\n"));
+        assert!(ini_vodka_on("\u{feff}# comment\n[options]\nVODKA = ON # inline\n"));
+        assert!(!ini_vodka_on("[options]\nvodka = off\n"));
+        assert!(!ini_vodka_on("[options]\nvodka = on\nvodka = off\n"));
+        assert!(ini_vodka_on("[options]\nvodka = off\nvodka = on\n"));
+        // Outside [options] is ignored.
+        assert!(!ini_vodka_on("[foot]\nvodka = on\n"));
+        assert!(!ini_vodka_on("vodka = on\n"));
+        assert!(!ini_vodka_on("[options]\n# vodka = on\n"));
     }
 
     fn round(text: &str) -> String {

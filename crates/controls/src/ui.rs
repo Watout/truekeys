@@ -193,6 +193,69 @@ fn spin_pair(base: usize, in_host: impl Fn(usize) -> bool, read: impl Fn(usize, 
         (Some(x), Some(y)) if x != y)
 }
 
+// LMB 0.9.x native direct-launch patches LOCK_ENTER with `E9 <rel32>` and 0x04D9_DA60 with
+// either `EB F9 90` (short jump -7 to 0x04D9_DA5B `E9 <rel32>`) or a direct `E9 <rel32>`,
+// targeting `.nvi` stubs inside `base` of the form `FF 25 <disp32>` pointing to an 8-byte
+// function pointer in `larp_runtime.dll` or `larp_hal.dll`.
+fn native_spin_site(
+    at: usize,
+    allow_short_back: bool,
+    in_image: impl Fn(usize) -> bool,
+    in_lmb: impl Fn(usize) -> bool,
+    read: impl Fn(usize, &mut [u8]) -> bool,
+) -> Option<usize> {
+    let mut code = [0u8; 5];
+    if !read(at, &mut code) {
+        return None;
+    }
+    let jmp_at = if allow_short_back && code[..3] == [0xeb, 0xf9, 0x90] {
+        let back = at.checked_sub(5)?;
+        if !read(back, &mut code) {
+            return None;
+        }
+        back
+    } else {
+        at
+    };
+    if code[0] != 0xe9 {
+        return None;
+    }
+    let rel = i32::from_le_bytes(code[1..5].try_into().ok()?);
+    let stub = jmp_at.checked_add(5)?.checked_add_signed(rel as isize)?;
+    if !in_image(stub) {
+        return None;
+    }
+    let mut jmp = [0u8; 6];
+    if !read(stub, &mut jmp) || jmp[..2] != [0xff, 0x25] {
+        return None;
+    }
+    let disp = i32::from_le_bytes(jmp[2..6].try_into().ok()?);
+    let slot = stub.checked_add(6)?.checked_add_signed(disp as isize)?;
+    let mut ptr = [0u8; 8];
+    if !read(slot, &mut ptr) {
+        return None;
+    }
+    let target = u64::from_le_bytes(ptr) as usize;
+    in_lmb(target).then_some(target)
+}
+
+fn native_spin_pair(
+    base: usize,
+    in_image: impl Fn(usize) -> bool,
+    in_lmb: impl Fn(usize) -> bool,
+    read: impl Fn(usize, &mut [u8]) -> bool,
+) -> bool {
+    let a = base + LOCK_ENTER;
+    let b = base + 0x04d9_da60;
+    matches!(
+        (
+            native_spin_site(a, false, &in_image, &in_lmb, &read),
+            native_spin_site(b, true, &in_image, &in_lmb, &read),
+        ),
+        (Some(x), Some(y)) if x != y
+    )
+}
+
 #[cfg(not(test))]
 fn lmb_lock(base: usize) -> bool {
     use crate::host::{native, os, sys};
@@ -200,15 +263,34 @@ fn lmb_lock(base: usize) -> bool {
         return false;
     }
     let exe = os::current_module_handle();
+    if exe == 0 {
+        return false;
+    }
+    let is_exec_image = |at: usize, owner: usize| {
+        sys::query(at).is_some_and(|r| {
+            r.allocation_base == owner && r.kind == 0x1000000 && r.readable() && r.protect & 0xf0 != 0
+        })
+    };
+    if exe == base {
+        // SAFETY: these are loaded module names, no libraries are loaded here.
+        let (Some(runtime), Some(hal)) = (
+            unsafe { os::find_module("larp_runtime.dll") },
+            unsafe { os::find_module("larp_hal.dll") },
+        ) else {
+            return false;
+        };
+        let (runtime, hal) = (runtime as usize, hal as usize);
+        let in_image = |at| is_exec_image(at, base);
+        let in_lmb = |at| is_exec_image(at, runtime) || is_exec_image(at, hal);
+        return native_spin_pair(base, in_image, in_lmb, os::read_memory);
+    }
     // SAFETY: these are loaded module names, no libraries are loaded here.
-    if exe == 0 || exe == base || !["larp.exe", "larp-znver5.exe"].iter().any(|name| {
+    if !["larp.exe", "larp-znver5.exe"].iter().any(|name| {
         unsafe { os::find_module(name) }.is_some_and(|p| p as usize == exe)
     }) {
         return false;
     }
-    let in_host = |at| sys::query(at).is_some_and(|r| {
-        r.allocation_base == exe && r.kind == 0x1000000 && r.readable() && r.protect & 0xf0 != 0
-    });
+    let in_host = |at| is_exec_image(at, exe);
     spin_pair(base, in_host, os::read_memory)
 }
 
@@ -558,6 +640,107 @@ mod tests {
         assert!(!pair(8, true, host)); // both cannot be the same function
         assert!(!spin_pair(base, in_host, |_, _| false));
         assert!(spin_site(host, &[0xe9, 0, 0, 0, 0, 0xcc], |_| false, |_, _| true).is_none());
+    }
+
+    #[test]
+    fn meter_accepts_only_valid_native_lmb_spin_pairs() {
+        let base: usize = 0x1_4000_0000;
+        let stub_a: usize = base + 0x0B06_E000;
+        let stub_b: usize = base + 0x0B06_E020;
+        let slot_a: usize = base + 0x0B07_0000;
+        let slot_b: usize = base + 0x0B07_0008;
+        let lmb_rt: usize = 0x7FFA_1000_1234;
+        let lmb_hal: usize = 0x7FFA_2000_5678;
+        let foreign: usize = 0x7FFA_9999_0000;
+
+        let in_image = |at| at == stub_a || at == stub_b;
+        let in_lmb = |at| at == lmb_rt || at == lmb_hal;
+
+        let run = |short_back_b: bool,
+                   stub_b_op: [u8; 2],
+                   dst_a: usize,
+                   dst_b: usize,
+                   stub_a_in_img: bool,
+                   short_back_a: bool| {
+            native_spin_pair(
+                base,
+                |at| (stub_a_in_img && at == stub_a) || at == stub_b,
+                in_lmb,
+                |at, buf| {
+                    if at == base + LOCK_ENTER {
+                        if short_back_a {
+                            buf[..3].copy_from_slice(&[0xeb, 0xf9, 0x90]);
+                            return true;
+                        }
+                        buf[0] = 0xe9;
+                        let rel = (stub_a as i64 - at as i64 - 5) as i32;
+                        buf[1..5].copy_from_slice(&rel.to_le_bytes());
+                        return true;
+                    }
+                    if at == base + LOCK_ENTER - 5 {
+                        buf[0] = 0xe9;
+                        let rel = (stub_a as i64 - at as i64 - 5) as i32;
+                        buf[1..5].copy_from_slice(&rel.to_le_bytes());
+                        return true;
+                    }
+                    if at == base + 0x04d9_da60 {
+                        if short_back_b {
+                            buf[..3].copy_from_slice(&[0xeb, 0xf9, 0x90]);
+                        } else {
+                            buf[0] = 0xe9;
+                            let rel = (stub_b as i64 - at as i64 - 5) as i32;
+                            buf[1..5].copy_from_slice(&rel.to_le_bytes());
+                        }
+                        return true;
+                    }
+                    if at == base + 0x04d9_da5b {
+                        buf[0] = 0xe9;
+                        let rel = (stub_b as i64 - at as i64 - 5) as i32;
+                        buf[1..5].copy_from_slice(&rel.to_le_bytes());
+                        return true;
+                    }
+                    if at == stub_a {
+                        let disp = (slot_a as i64 - (stub_a as i64 + 6)) as i32;
+                        buf[..2].copy_from_slice(&[0xff, 0x25]);
+                        buf[2..6].copy_from_slice(&disp.to_le_bytes());
+                        return true;
+                    }
+                    if at == stub_b {
+                        let disp = (slot_b as i64 - (stub_b as i64 + 6)) as i32;
+                        buf[..2].copy_from_slice(&stub_b_op);
+                        buf[2..6].copy_from_slice(&disp.to_le_bytes());
+                        return true;
+                    }
+                    if at == slot_a {
+                        buf.copy_from_slice(&(dst_a as u64).to_le_bytes());
+                        return true;
+                    }
+                    if at == slot_b {
+                        buf.copy_from_slice(&(dst_b as u64).to_le_bytes());
+                        return true;
+                    }
+                    false
+                },
+            )
+        };
+
+        // Valid: short jump EB F9 90 at 0x04D9_DA60 -> 0x04D9_DA5B E9 -> .nvi FF 25 -> larp_hal
+        assert!(run(true, [0xff, 0x25], lmb_rt, lmb_hal, true, false));
+        // Valid: direct E9 at 0x04D9_DA60 -> .nvi FF 25 -> larp_hal
+        assert!(run(false, [0xff, 0x25], lmb_rt, lmb_hal, true, false));
+        // Reject: same target address for both sites
+        assert!(!run(true, [0xff, 0x25], lmb_rt, lmb_rt, true, false));
+        // Reject: target outside larp_runtime.dll / larp_hal.dll
+        assert!(!run(true, [0xff, 0x25], lmb_rt, foreign, true, false));
+        assert!(!run(true, [0xff, 0x25], foreign, lmb_hal, true, false));
+        // Reject: stub is not FF 25
+        assert!(!run(true, [0x48, 0xb8], lmb_rt, lmb_hal, true, false));
+        // Reject: stub outside base executable image
+        assert!(!run(true, [0xff, 0x25], lmb_rt, lmb_hal, false, false));
+        // Reject: LOCK_ENTER does not allow EB F9 90 short-back jump
+        assert!(!run(true, [0xff, 0x25], lmb_rt, lmb_hal, true, true));
+        // Reject: unreadable memory
+        assert!(!native_spin_pair(base, in_image, in_lmb, |_, _| false));
     }
 
     #[test]

@@ -137,18 +137,26 @@ unsafe fn data_dir(base: usize, index: usize) -> (usize, usize) {
 /// itself, and the descriptors are still where the original header said.
 static IMPORT_DIR: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
-/// The bound address of `name` in the import address table of the image at `base`.
-unsafe fn imported(base: usize, name: &str) -> usize {
-    let saved = (IMPORT_DIR[0].load(Ordering::Relaxed), IMPORT_DIR[1].load(Ordering::Relaxed));
-    let (rva, size) = if saved.0 != 0 { saved } else { data_dir(base, 1) };
+/// The mapped image header's import directory (rva, size).
+unsafe fn header_import_dir(base: usize) -> (u32, u32) {
+    let (rva, size) = data_dir(base, 1);
+    (rva as u32, size as u32)
+}
+
+/// The bound address of `name` in the import directory `(rva, size)` of the image at `base`.
+unsafe fn imported_from_dir(base: usize, rva: u32, size: u32, name: &str) -> usize {
     if rva == 0 || size == 0 {
         return 0;
     }
-    let mut desc = base + rva;
+    let mut desc = base + rva as usize;
     loop {
         let (lookup, dll_name, iat) = (rd::<u32>(desc), rd::<u32>(desc + 12), rd::<u32>(desc + 16));
         if dll_name == 0 {
             return 0;
+        }
+        if iat == 0 {
+            desc += 20;
+            continue;
         }
         let names = if lookup != 0 { lookup } else { iat } as usize;
         let mut i = 0;
@@ -159,12 +167,33 @@ unsafe fn imported(base: usize, name: &str) -> usize {
             }
             // By name (not by ordinal): a hint word, then the name.
             if entry >> 63 == 0 && cstr_eq(base + (entry as usize & 0x7FFF_FFFF) + 2, name) {
-                return rd::<usize>(base + iat as usize + 8 * i);
+                let addr = rd::<usize>(base + iat as usize + 8 * i);
+                if addr != 0 {
+                    return addr;
+                }
             }
             i += 1;
         }
         desc += 20;
     }
+}
+
+/// The bound address of `name` in the import address table of the image at `base`.
+unsafe fn imported(base: usize, name: &str) -> usize {
+    let saved = (IMPORT_DIR[0].load(Ordering::Relaxed) as u32, IMPORT_DIR[1].load(Ordering::Relaxed) as u32);
+    if saved != (0, 0) {
+        let a = imported_from_dir(base, saved.0, saved.1, name);
+        if a != 0 {
+            return a;
+        }
+        let hdr = header_import_dir(base);
+        if hdr.0 != 0 && hdr.1 != 0 && hdr != saved {
+            return imported_from_dir(base, hdr.0, hdr.1, name);
+        }
+        return 0;
+    }
+    let hdr = header_import_dir(base);
+    imported_from_dir(base, hdr.0, hdr.1, name)
 }
 
 /// The base of the loaded module `name` (case-insensitive), from the PEB's load-order list.
@@ -306,7 +335,8 @@ pub unsafe fn init(image_base: usize, import_dir: (u32, u32)) {
         crate::native::init(imported(image_base, "GetModuleHandleW"), imported(image_base, "GetProcAddress"));
     }
     for f in FROM_GAME {
-        f.addr.store(imported(image_base, f.name), Ordering::Relaxed);
+        let game = imported(image_base, f.name);
+        f.addr.store(if game != 0 { game } else { system(f.name) }, Ordering::Relaxed);
     }
     for f in FROM_SYSTEM {
         f.addr.store(system(f.name), Ordering::Relaxed);

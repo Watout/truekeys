@@ -71,10 +71,17 @@ pub extern "system" fn truekeys_start(image_base: usize) {
         log::line(format_args!("native host (PengVIn): no Windows underneath; the mouse comes from the display server"));
     }
     fs::init();
-    // SAFETY: the mapped supported image; every site's bytes are checked first.
-    unsafe { glyphs::install(image_base) };
     #[cfg(feature = "asi")]
-    start_controls();
+    truekeys_controls::vodka_early_disable();
+    // SAFETY: the mapped supported image; every site's bytes are checked first.
+    let ui_find_hooked = unsafe { glyphs::install(image_base) };
+    #[cfg(feature = "asi")]
+    if !ui_find_hooked {
+        log::line(format_args!("controls: UI file lookup not hooked; starting controls immediately"));
+        start_controls();
+    }
+    #[cfg(not(feature = "asi"))]
+    let _ = ui_find_hooked;
 }
 
 /// Whether PengVIn's own keyboard mode and its key prompts are in the game's code: it puts both in
