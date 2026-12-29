@@ -137,6 +137,11 @@ unsafe fn data_dir(base: usize, index: usize) -> (usize, usize) {
 /// itself, and the descriptors are still where the original header said.
 static IMPORT_DIR: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
+/// Maximum `e_lfanew` that keeps all 264 bytes of `IMAGE_NT_HEADERS64` inside the first 4 KiB page.
+const MAX_LFANEW: usize = 0x1000 - 0x108;
+/// Minimum `SizeOfOptionalHeader` covering through `DataDirectory[1]` and adjacent PE32+ fields.
+const MIN_OPTIONAL_HEADER: usize = 0x98;
+
 /// The mapped PE32+ image's `SizeOfImage`, after verifying DOS/NT header offsets and signatures;
 /// 0 if the header is invalid or truncated.
 unsafe fn image_size(base: usize) -> usize {
@@ -144,11 +149,14 @@ unsafe fn image_size(base: usize) -> usize {
         return 0;
     }
     let e_lfanew = rd::<u32>(base + 0x3C) as usize;
-    if !(0x40..=0x1000).contains(&e_lfanew) {
+    if !(0x40..=MAX_LFANEW).contains(&e_lfanew) {
         return 0;
     }
     let nt = base + e_lfanew;
-    if rd::<u32>(nt) != 0x0000_4550 || rd::<u16>(nt + 0x18) != 0x020B {
+    if rd::<u32>(nt) != 0x0000_4550
+        || (rd::<u16>(nt + 0x14) as usize) < MIN_OPTIONAL_HEADER
+        || rd::<u16>(nt + 0x18) != 0x020B
+    {
         return 0;
     }
     let size = rd::<u32>(nt + 0x18 + 56) as usize;
@@ -178,7 +186,12 @@ unsafe fn imported_from_dir(base: usize, rva: u32, size: u32, name: &str) -> usi
     while offset.saturating_add(20) <= size as usize
         && (rva as usize).saturating_add(offset).saturating_add(20) <= img_size
     {
-        let desc = base + rva as usize + offset;
+        let Some(desc) = base.checked_add((rva as usize).saturating_add(offset)) else {
+            return 0;
+        };
+        if !is_readable_range(desc, 20) {
+            return 0;
+        }
         let (lookup, dll_name, iat) = (rd::<u32>(desc), rd::<u32>(desc + 12), rd::<u32>(desc + 16));
         if dll_name == 0 {
             return 0;
@@ -196,15 +209,28 @@ unsafe fn imported_from_dir(base: usize, rva: u32, size: u32, name: &str) -> usi
             if lookup_rva.saturating_add(8) > img_size || iat_rva.saturating_add(8) > img_size {
                 break;
             }
-            let entry = rd::<u64>(base + lookup_rva);
+            let (Some(lookup_at), Some(iat_at)) =
+                (base.checked_add(lookup_rva), base.checked_add(iat_rva))
+            else {
+                break;
+            };
+            if !is_readable_range(lookup_at, 8) || !is_readable_range(iat_at, 8) {
+                break;
+            }
+            let entry = rd::<u64>(lookup_at);
             if entry == 0 {
                 break;
             }
             // By-name import in PE32+: high 33 bits must be zero (not ordinal / not a bound pointer).
             if entry >> 31 == 0 {
                 let name_rva = (entry as usize & 0x7FFF_FFFF).saturating_add(2);
-                if name_rva.saturating_add(name.len()) < img_size && cstr_eq(base + name_rva, name) {
-                    let addr = rd::<usize>(base + iat_rva);
+                let name_len = name.len().saturating_add(1);
+                if name_rva.saturating_add(name_len) <= img_size
+                    && base
+                        .checked_add(name_rva)
+                        .is_some_and(|at| is_readable_range(at, name_len) && cstr_eq(at, name))
+                {
+                    let addr = rd::<usize>(iat_at);
                     // Exclude unbound IAT slots where the IAT still holds the ILT RVA entry.
                     if addr != 0 && addr as u64 != entry {
                         return addr;
@@ -395,29 +421,91 @@ struct MemoryBasicInformation {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<MemoryBasicInformation>() == 48);
 
+const USER_ADDR_LIMIT: usize = 0x7FFF_FFFF_0000;
+const MEM_COMMIT: u32 = 0x1000;
+const MEM_FREE: u32 = 0x10000;
+const PAGE_GUARD: u32 = 0x100;
+const PAGE_READABLE_MASK: u32 = 0xEE;
+const MIN_HEADER_REGION: usize = 0x1000;
+
+type VirtualQueryFn = extern "system" fn(usize, *mut MemoryBasicInformation, usize) -> usize;
+
+static DIRECT_VIRTUAL_QUERY: AtomicUsize = AtomicUsize::new(0);
+
+unsafe fn resolve_virtual_query() -> Option<VirtualQueryFn> {
+    let mut addr = DIRECT_VIRTUAL_QUERY.load(Ordering::Relaxed);
+    if addr == 0 {
+        addr = ["kernelbase.dll", "kernel32.dll"]
+            .iter()
+            .map(|m| module(m))
+            .filter(|&b| b != 0)
+            .map(|b| exported(b, "VirtualQuery"))
+            .find(|&a| a != 0)
+            .unwrap_or(0);
+        if addr != 0 {
+            DIRECT_VIRTUAL_QUERY.store(addr, Ordering::Relaxed);
+        }
+    }
+    (addr != 0).then(|| core::mem::transmute::<usize, VirtualQueryFn>(addr))
+}
+
+/// Checks whether `[addr, addr + len)` is backed by committed, readable, non-guard memory pages
+/// without heap allocation or [`init`]. On non-Windows targets or native Linux hosts without a
+/// Windows module list (PengVIn), validates only that the range is non-null, non-empty, and does
+/// not overflow.
+pub unsafe fn is_readable_range(addr: usize, len: usize) -> bool {
+    if addr == 0 || len == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    #[cfg(not(windows))]
+    {
+        let _ = end;
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if crate::native::detect() {
+            return true;
+        }
+        let Some(query) = resolve_virtual_query() else {
+            return false;
+        };
+        let mbi_size = core::mem::size_of::<MemoryBasicInformation>();
+        let mut cur = addr;
+        while cur < end {
+            let mut mbi: MemoryBasicInformation = core::mem::zeroed();
+            if query(cur, &mut mbi, mbi_size) == 0 || mbi.region_size == 0 {
+                return false;
+            }
+            if mbi.state != MEM_COMMIT
+                || (mbi.protect & PAGE_GUARD) != 0
+                || (mbi.protect & PAGE_READABLE_MASK) == 0
+            {
+                return false;
+            }
+            let Some(region_end) = mbi.base_address.checked_add(mbi.region_size) else {
+                return false;
+            };
+            if mbi.base_address > cur || region_end <= cur {
+                return false;
+            }
+            cur = region_end;
+        }
+        true
+    }
+}
+
 /// Scans user-mode virtual memory via `VirtualQuery` (resolved directly from `kernelbase.dll` /
 /// `kernel32.dll` without requiring [`init`]) for a committed, readable, non-guard image header
-/// allocation satisfying `pred(allocation_base)`. Returns the first matching `allocation_base` or
-/// `0` if none is found.
+/// allocation satisfying `pred(allocation_base)` whose VAD spans `SizeOfImage`. Returns the first
+/// matching `allocation_base` or `0` if none is found.
 pub unsafe fn find_mapped_image(mut pred: impl FnMut(usize) -> bool) -> usize {
-    const USER_ADDR_LIMIT: usize = 0x7FFF_FFFF_0000;
-    const MEM_COMMIT: u32 = 0x1000;
-    const PAGE_GUARD: u32 = 0x100;
-    const PAGE_READABLE_MASK: u32 = 0xEE;
-    const MIN_HEADER_REGION: usize = 0x1000;
-
-    let vq = ["kernelbase.dll", "kernel32.dll"]
-        .iter()
-        .map(|m| module(m))
-        .filter(|&b| b != 0)
-        .map(|b| exported(b, "VirtualQuery"))
-        .find(|&a| a != 0)
-        .unwrap_or(0);
-    if vq == 0 {
+    let Some(query) = resolve_virtual_query() else {
         return 0;
-    }
-    let query: extern "system" fn(usize, *mut MemoryBasicInformation, usize) -> usize =
-        core::mem::transmute(vq);
+    };
     let mbi_size = core::mem::size_of::<MemoryBasicInformation>();
     let mut addr = 0usize;
     let mut last_alloc = 0usize;
@@ -437,7 +525,20 @@ pub unsafe fn find_mapped_image(mut pred: impl FnMut(usize) -> bool) -> usize {
         {
             last_alloc = alloc;
             if pred(alloc) {
-                return alloc;
+                let img_size = image_size(alloc);
+                if img_size >= MIN_HEADER_REGION {
+                    if let Some(last) = alloc.checked_add(img_size - 1) {
+                        if last < USER_ADDR_LIMIT {
+                            let mut end_mbi: MemoryBasicInformation = core::mem::zeroed();
+                            if query(last, &mut end_mbi, mbi_size) != 0
+                                && end_mbi.allocation_base == alloc
+                                && end_mbi.state != MEM_FREE
+                            {
+                                return alloc;
+                            }
+                        }
+                    }
+                }
             }
         }
         let next = mbi.base_address.saturating_add(mbi.region_size);
@@ -465,16 +566,19 @@ unsafe fn exported_depth(base: usize, name: &[u8], depth: u32) -> usize {
         return 0;
     }
     let dir = base + rva;
-    let (n, funcs, names, ords) = (
+    let (num_funcs, n, funcs, names, ords) = (
+        rd::<u32>(dir + 0x14) as usize,
         rd::<u32>(dir + 0x18) as usize,
         rd::<u32>(dir + 0x1C) as usize,
         rd::<u32>(dir + 0x20) as usize,
         rd::<u32>(dir + 0x24) as usize,
     );
-    if n == 0
+    if num_funcs == 0
+        || n == 0
         || funcs == 0
         || names == 0
         || ords == 0
+        || funcs.saturating_add(num_funcs.saturating_mul(4)) > img_size
         || names.saturating_add(n.saturating_mul(4)) > img_size
         || ords.saturating_add(n.saturating_mul(2)) > img_size
     {
@@ -482,16 +586,26 @@ unsafe fn exported_depth(base: usize, name: &[u8], depth: u32) -> usize {
     }
     for i in 0..n {
         let name_rva = rd::<u32>(base + names + 4 * i) as usize;
-        if name_rva.saturating_add(name.len()) < img_size && cstr_bytes_eq(base + name_rva, name) {
+        if name_rva != 0
+            && name_rva.saturating_add(name.len()) < img_size
+            && cstr_bytes_eq(base + name_rva, name)
+        {
             let ord = rd::<u16>(base + ords + 2 * i) as usize;
+            if ord >= num_funcs {
+                return 0;
+            }
             let func_slot = funcs.saturating_add(ord.saturating_mul(4));
             if func_slot.saturating_add(4) > img_size {
                 return 0;
             }
             let f = rd::<u32>(base + func_slot) as usize;
+            if f == 0 || f >= img_size {
+                return 0;
+            }
             // An address inside the export directory is a forwarder string ("dll.function").
             if f >= rva && f < rva.saturating_add(size) {
-                return if depth < 4 && f < img_size { forwarded(base + f, depth) } else { 0 };
+                let max_len = (img_size - f).min(128);
+                return if depth < 4 { forwarded(base + f, max_len, depth) } else { 0 };
             }
             return base + f;
         }
@@ -500,21 +614,28 @@ unsafe fn exported_depth(base: usize, name: &[u8], depth: u32) -> usize {
 }
 
 /// Resolves the forwarder string at `at` ("module.function"; by-ordinal forwarders unsupported).
-unsafe fn forwarded(at: usize, depth: u32) -> usize {
+/// Requires a NUL terminator within `max_len` bytes (capped at 128).
+unsafe fn forwarded(at: usize, max_len: usize, depth: u32) -> usize {
     let mut s = [0u8; 128];
+    let limit = max_len.min(s.len());
     let mut len = 0;
-    while len < s.len() {
+    let mut terminated = false;
+    while len < limit {
         let c = rd::<u8>(at + len);
         if c == 0 {
+            terminated = true;
             break;
         }
         s[len] = c;
         len += 1;
     }
+    if !terminated {
+        return 0;
+    }
     let s = &s[..len];
     let Some(dot) = s.iter().rposition(|&c| c == b'.') else { return 0 };
     let (dll, func) = (&s[..dot], &s[dot + 1..]);
-    if func.first() == Some(&b'#') {
+    if dll.is_empty() || func.is_empty() || func.first() == Some(&b'#') {
         return 0;
     }
     let mut m = [0u8; 132];
@@ -616,7 +737,7 @@ pub fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{imported_from_dir, imported_with_saved};
+    use super::{exported, image_size, imported_from_dir, imported_with_saved, is_readable_range, MAX_LFANEW};
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -637,6 +758,7 @@ mod tests {
         write_u16(&mut buf, 0, 0x5A4D); // MZ
         write_u32(&mut buf, 0x3C, nt as u32);
         write_u32(&mut buf, nt, 0x0000_4550); // PE\0\0
+        write_u16(&mut buf, nt + 0x14, 0xF0); // SizeOfOptionalHeader (PE32+)
         write_u16(&mut buf, nt + 0x18, 0x020B); // PE32+
         write_u32(&mut buf, nt + 0x18 + 56, size as u32); // SizeOfImage
         write_u32(&mut buf, nt + 0x18 + 0x70 + 8, hdr_rva);
@@ -703,6 +825,82 @@ mod tests {
             assert_eq!(imported_with_saved(base, (0x200, 60), "GetTickCount64"), 0x7FFA_5566_7788);
             // Zero saved dir uses header dir directly.
             assert_eq!(imported_with_saved(base, (0, 0), "GetTickCount64"), 0x7FFA_5566_7788);
+        }
+    }
+
+    #[test]
+    fn image_size_and_exported_enforce_single_page_header_and_export_slot_bounds() {
+        // Strict 1-page PE32+: e_lfanew = MAX_LFANEW (0x0EF8) succeeds; 0x0EF9 and 0x1000 fail.
+        let mut page = vec![0u8; 0x1000];
+        let set_nt = |buf: &mut [u8], nt: usize, opt_size: u16| {
+            buf.fill(0);
+            write_u16(buf, 0, 0x5A4D);
+            write_u32(buf, 0x3C, nt as u32);
+            if nt + 0x108 <= buf.len() {
+                write_u32(buf, nt, 0x0000_4550);
+                write_u16(buf, nt + 0x14, opt_size);
+                write_u16(buf, nt + 0x18, 0x020B);
+                write_u32(buf, nt + 0x18 + 56, 0x1000);
+            }
+        };
+        set_nt(&mut page, MAX_LFANEW, 0xF0);
+        // SAFETY: `page` is a valid 4 KiB buffer.
+        unsafe {
+            assert_eq!(image_size(page.as_ptr() as usize), 0x1000);
+            // SizeOfOptionalHeader < 0x98 rejected.
+            write_u16(&mut page, MAX_LFANEW + 0x14, 0x90);
+            assert_eq!(image_size(page.as_ptr() as usize), 0);
+            // e_lfanew > MAX_LFANEW rejected without cross-page read.
+            write_u32(&mut page, 0x3C, (MAX_LFANEW + 1) as u32);
+            assert_eq!(image_size(page.as_ptr() as usize), 0);
+            write_u32(&mut page, 0x3C, 0x1000);
+            assert_eq!(image_size(page.as_ptr() as usize), 0);
+            // is_readable_range accepts live buffer and rejects null/overflow.
+            assert!(is_readable_range(page.as_ptr() as usize, page.len()));
+            assert!(!is_readable_range(0, 16));
+            assert!(!is_readable_range(usize::MAX - 4, 16));
+        }
+
+        // Export table hardening: f == 0, ord >= num_funcs, name_rva == 0, unterminated forwarder.
+        let mut pe = make_pe(0x1000, 0, 0);
+        let nt = 0x80usize;
+        // DataDirectory[0] = (0x300, 0x100)
+        write_u32(&mut pe, nt + 0x18 + 0x70, 0x300);
+        write_u32(&mut pe, nt + 0x18 + 0x70 + 4, 0x100);
+        // IMAGE_EXPORT_DIRECTORY at 0x300: num_funcs=2, n=4, funcs=0x400, names=0x420, ords=0x440
+        write_u32(&mut pe, 0x300 + 0x14, 2);
+        write_u32(&mut pe, 0x300 + 0x18, 4);
+        write_u32(&mut pe, 0x300 + 0x1C, 0x400);
+        write_u32(&mut pe, 0x300 + 0x20, 0x420);
+        write_u32(&mut pe, 0x300 + 0x24, 0x440);
+        // Funcs: [0] = 0 (empty slot!), [1] = 0x380 (forwarder inside export dir without NUL)
+        write_u32(&mut pe, 0x400, 0);
+        write_u32(&mut pe, 0x404, 0x380);
+        // Names: [0]=0 (invalid name_rva), [1]=0x500 ("ZeroSlot"), [2]=0x520 ("BadOrd"), [3]=0x540 ("BadFwd")
+        write_u32(&mut pe, 0x420, 0);
+        write_u32(&mut pe, 0x424, 0x500);
+        write_u32(&mut pe, 0x428, 0x520);
+        write_u32(&mut pe, 0x42C, 0x540);
+        // Ords: [0]=0, [1]=0 (ZeroSlot -> f==0), [2]=9 (BadOrd >= num_funcs), [3]=1 (BadFwd -> unterminated)
+        write_u16(&mut pe, 0x440, 0);
+        write_u16(&mut pe, 0x442, 0);
+        write_u16(&mut pe, 0x444, 9);
+        write_u16(&mut pe, 0x446, 1);
+        pe[0x500..0x509].copy_from_slice(b"ZeroSlot\0");
+        pe[0x520..0x527].copy_from_slice(b"BadOrd\0");
+        pe[0x540..0x547].copy_from_slice(b"BadFwd\0");
+        // Fill forwarder region at 0x380..0x400 with non-zero bytes (no NUL terminator within 128B).
+        pe[0x380..0x400].fill(b'A');
+
+        let base = pe.as_ptr() as usize;
+        // SAFETY: `pe` is a valid 4 KiB buffer.
+        unsafe {
+            assert_eq!(exported(base, "ZeroSlot"), 0);
+            assert_eq!(exported(base, "BadOrd"), 0);
+            assert_eq!(exported(base, "BadFwd"), 0);
+            // Valid non-zero slot works.
+            write_u32(&mut pe, 0x400, 0x600);
+            assert_eq!(exported(base, "ZeroSlot"), base + 0x600);
         }
     }
 }

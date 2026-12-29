@@ -132,18 +132,25 @@ const PENGVIN_SLOT: [u16; 19] = {
     wide
 };
 
-/// Validates that `base` starts with a PE32+ header whose `e_lfanew` falls within `0x40..=0x1000`,
-/// returning the NT header address.
+/// Maximum `e_lfanew` that keeps all 264 bytes of `IMAGE_NT_HEADERS64` inside the first 4 KiB page.
+const MAX_LFANEW: usize = 0x1000 - 0x108;
+/// Minimum `SizeOfOptionalHeader` covering through `DataDirectory[1]` and adjacent PE32+ fields.
+const MIN_OPTIONAL_HEADER: usize = 0x98;
+
+/// Validates that `base` starts with a PE32+ header whose `e_lfanew` falls within `0x40..=MAX_LFANEW`
+/// (keeping all 264 bytes of `IMAGE_NT_HEADERS64` inside the first 4 KiB page) and whose
+/// `SizeOfOptionalHeader >= 0x98`, returning the NT header address.
 unsafe fn pe32_plus_nt(base: usize) -> Option<usize> {
     if base == 0 || (base as *const u16).read_unaligned() != 0x5A4D {
         return None;
     }
     let e_lfanew = ((base + 0x3C) as *const u32).read_unaligned() as usize;
-    if !(0x40..=0x1000).contains(&e_lfanew) {
+    if !(0x40..=MAX_LFANEW).contains(&e_lfanew) {
         return None;
     }
     let nt = base.checked_add(e_lfanew)?;
     if (nt as *const u32).read_unaligned() != 0x0000_4550
+        || (((nt + 0x14) as *const u16).read_unaligned() as usize) < MIN_OPTIONAL_HEADER
         || ((nt + 0x18) as *const u16).read_unaligned() != 0x020B
     {
         return None;
@@ -209,10 +216,15 @@ unsafe fn find_game_image() -> usize {
 
 /// Chooses `TRUEKEYS_IMPORT_DIR` for the mapped supported game image at `base`: only expanded
 /// native images (`SizeOfImage > BUILD_IMAGE_SIZE`) under `asi` whose PE header `DataDirectory[1]`
-/// points to a non-empty import table at a different RVA clear the saved directory (`[0, 0]`).
-/// Every other case keeps `BUILD_IMPORT_DIR` (including LMB 0.8.x where `DataDirectory[1]` points
-/// to a 20-byte all-zero terminator while the original `BUILD_IMPORT_DIR` retains bound imports).
-unsafe fn choose_import_dir_for_mode(base: usize, is_asi: bool) -> [u32; 2] {
+/// points to a committed, readable, non-empty import table at a different RVA clear the saved
+/// directory (`[0, 0]`). Every other case keeps `BUILD_IMPORT_DIR` (including LMB 0.8.x where
+/// `DataDirectory[1]` points to a 20-byte all-zero terminator while the original `BUILD_IMPORT_DIR`
+/// retains bound imports).
+unsafe fn choose_import_dir_for_mode(
+    base: usize,
+    is_asi: bool,
+    is_readable: impl Fn(usize, usize) -> bool,
+) -> [u32; 2] {
     if !is_asi {
         return BUILD_IMPORT_DIR;
     }
@@ -228,7 +240,11 @@ unsafe fn choose_import_dir_for_mode(base: usize, is_asi: bool) -> [u32; 2] {
     let header_has_imports = header_imp_rva != 0
         && header_imp_size >= 20
         && (header_imp_rva as usize).saturating_add(20) <= size as usize
-        && ((base + header_imp_rva as usize + 12) as *const u32).read_unaligned() != 0;
+        && base
+            .checked_add(header_imp_rva as usize)
+            .is_some_and(|imp_at| {
+                is_readable(imp_at, 20) && ((imp_at + 12) as *const u32).read_unaligned() != 0
+            });
     if header_has_imports && header_imp_rva != BUILD_IMPORT_DIR[0] {
         [0, 0]
     } else {
@@ -237,20 +253,47 @@ unsafe fn choose_import_dir_for_mode(base: usize, is_asi: bool) -> [u32; 2] {
 }
 
 unsafe fn choose_import_dir(base: usize) -> [u32; 2] {
-    choose_import_dir_for_mode(base, cfg!(feature = "asi"))
+    choose_import_dir_for_mode(base, cfg!(feature = "asi"), |at, len| {
+        truekeys_host::win::is_readable_range(at, len)
+    })
 }
 
 /// Whether the image already carries truekeys (an exe the old patcher wrote: a `.tkeys` section).
 /// Then that copy runs and this one only forwards; two would hook the same code.
-#[cfg(not(test))]
-unsafe fn patched(base: usize) -> bool {
+unsafe fn patched_with_readable(base: usize, is_readable: impl Fn(usize, usize) -> bool) -> bool {
     let Some(nt) = pe32_plus_nt(base) else {
         return false;
     };
+    let size = ((nt + 0x18 + 56) as *const u32).read_unaligned() as usize;
+    if size < 0x1000 {
+        return false;
+    }
+    let headers = (((nt + 0x18 + 60) as *const u32).read_unaligned() as usize).clamp(0x1000, size);
     let count = ((nt + 6) as *const u16).read_unaligned() as usize;
     let optional = ((nt + 0x14) as *const u16).read_unaligned() as usize;
-    let first = nt + 0x18 + optional;
-    (0..count.min(96)).any(|i| core::slice::from_raw_parts((first + 40 * i) as *const u8, 8).starts_with(b".tkeys"))
+    let first_off = (nt - base).saturating_add(0x18).saturating_add(optional);
+    for i in 0..count.min(96) {
+        let sec_off = first_off.saturating_add(40 * i);
+        let sec_end = sec_off.saturating_add(40);
+        if sec_end > headers {
+            return false;
+        }
+        let Some(sec_at) = base.checked_add(sec_off) else {
+            return false;
+        };
+        if sec_end > 0x1000 && !is_readable(sec_at, 40) {
+            return false;
+        }
+        if core::slice::from_raw_parts(sec_at as *const u8, 8).starts_with(b".tkeys") {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(test))]
+unsafe fn patched(base: usize) -> bool {
+    patched_with_readable(base, |at, len| truekeys_host::win::is_readable_range(at, len))
 }
 
 /// The DLL's entry point (build.rs: `/ENTRY`). On process attach: the game's image is mapped and
@@ -279,8 +322,8 @@ pub extern "system" fn truekeys_dll_main(module: *mut c_void, reason: u32, _rese
 #[cfg(test)]
 mod tests {
     use super::{
-        choose_import_dir, choose_import_dir_for_mode, supported, supported_for_mode,
-        BUILD_IMAGE_SIZE, BUILD_IMPORT_DIR, BUILD_TIME_STAMP,
+        choose_import_dir, choose_import_dir_for_mode, patched_with_readable, supported,
+        supported_for_mode, BUILD_IMAGE_SIZE, BUILD_IMPORT_DIR, BUILD_TIME_STAMP, MAX_LFANEW,
     };
     use alloc::vec;
     use alloc::vec::Vec;
@@ -308,8 +351,10 @@ mod tests {
         write_u32(buf, 0x3C, nt as u32);
         write_u32(buf, nt, 0x0000_4550); // PE\0\0
         write_u32(buf, nt + 8, stamp);
+        write_u16(buf, nt + 0x14, 0xF0); // SizeOfOptionalHeader (PE32+)
         write_u16(buf, nt + 0x18, magic);
         write_u32(buf, nt + 0x18 + 56, size_of_image);
+        write_u32(buf, nt + 0x18 + 60, 0x1000); // SizeOfHeaders
         write_u32(buf, nt + 0x18 + 0x70 + 8, imp_rva);
         write_u32(buf, nt + 0x18 + 0x70 + 12, imp_size);
     }
@@ -355,7 +400,7 @@ mod tests {
         unsafe {
             assert!(supported_for_mode(base, true));
             assert!(supported(base));
-            let chosen = choose_import_dir_for_mode(base, true);
+            let chosen = choose_import_dir_for_mode(base, true, |_, _| true);
             assert_eq!(chosen, BUILD_IMPORT_DIR);
             assert_eq!(choose_import_dir(base), BUILD_IMPORT_DIR);
             // Regression guard: `[0, 0]` would fail to resolve because the header points to zeros.
@@ -395,7 +440,7 @@ mod tests {
             assert!(supported_for_mode(base, true));
             assert!(!supported_for_mode(base, false));
             // ASI mode switches to header imports `[0, 0]` for expanded native images.
-            assert_eq!(choose_import_dir_for_mode(base, true), [0, 0]);
+            assert_eq!(choose_import_dir_for_mode(base, true, |_, _| true), [0, 0]);
             assert_eq!(
                 choose_import_dir(base),
                 if cfg!(feature = "asi") { [0, 0] } else { BUILD_IMPORT_DIR }
@@ -405,7 +450,7 @@ mod tests {
                 BOUND_ADDR
             );
             // Non-ASI mode always keeps BUILD_IMPORT_DIR.
-            assert_eq!(choose_import_dir_for_mode(base, false), BUILD_IMPORT_DIR);
+            assert_eq!(choose_import_dir_for_mode(base, false, |_, _| true), BUILD_IMPORT_DIR);
         }
 
         // Now zero out the first descriptor's Name RVA (empty terminator): must retain BUILD_IMPORT_DIR.
@@ -413,7 +458,7 @@ mod tests {
         let base = pe.as_ptr() as usize;
         // SAFETY: `pe` remains valid.
         unsafe {
-            assert_eq!(choose_import_dir_for_mode(base, true), BUILD_IMPORT_DIR);
+            assert_eq!(choose_import_dir_for_mode(base, true, |_, _| true), BUILD_IMPORT_DIR);
         }
 
         // Restore non-zero Name RVA, but shrink header_imp_size below 20 bytes: must retain BUILD_IMPORT_DIR.
@@ -422,7 +467,27 @@ mod tests {
         let base = pe.as_ptr() as usize;
         // SAFETY: `pe` remains valid.
         unsafe {
-            assert_eq!(choose_import_dir_for_mode(base, true), BUILD_IMPORT_DIR);
+            assert_eq!(choose_import_dir_for_mode(base, true, |_, _| true), BUILD_IMPORT_DIR);
+        }
+
+        // Unreadable header import RVA on a 4 KiB-only backing buffer must NEVER be dereferenced
+        // and must safely return BUILD_IMPORT_DIR when `is_readable` returns `false`.
+        let mut header_only = vec![0u8; 0x1000];
+        write_pe_header(
+            &mut header_only,
+            0x80,
+            0x020B,
+            BUILD_TIME_STAMP,
+            EXPANDED_SIZE,
+            0x0500_0000,
+            40,
+        );
+        // SAFETY: `is_readable` returns false, so `base + 0x0500_0000` is never dereferenced.
+        unsafe {
+            assert_eq!(
+                choose_import_dir_for_mode(header_only.as_ptr() as usize, true, |_, _| false),
+                BUILD_IMPORT_DIR
+            );
         }
     }
 
@@ -432,14 +497,14 @@ mod tests {
         // SAFETY: null is handled without dereference.
         assert!(!unsafe { supported_for_mode(0, true) });
 
-        // Missing MZ magic.
-        let mut pe = vec![0u8; 0x2000];
+        // Strict single-page 4 KiB buffer: every valid read must stay within `[0, 0x1000)`.
+        let mut pe = vec![0u8; 0x1000];
         write_pe_header(&mut pe, 0x80, 0x020B, BUILD_TIME_STAMP, BUILD_IMAGE_SIZE, 0, 0);
         write_u16(&mut pe, 0, 0x0000);
         // SAFETY: `pe` is readable.
         assert!(!unsafe { supported_for_mode(pe.as_ptr() as usize, true) });
 
-        // Maliciously huge e_lfanew (> 0x1000) must be rejected without dereferencing out of bounds.
+        // Maliciously huge e_lfanew (> MAX_LFANEW) must be rejected without dereferencing OOB.
         write_pe_header(&mut pe, 0x80, 0x020B, BUILD_TIME_STAMP, BUILD_IMAGE_SIZE, 0, 0);
         write_u32(&mut pe, 0x3C, 0xFFFF_FFF0);
         assert!(!unsafe { supported_for_mode(pe.as_ptr() as usize, true) });
@@ -448,8 +513,15 @@ mod tests {
         write_u32(&mut pe, 0x3C, 0x20);
         assert!(!unsafe { supported_for_mode(pe.as_ptr() as usize, true) });
 
-        // e_lfanew just above upper bound (0x1004).
-        write_u32(&mut pe, 0x3C, 0x1004);
+        // Cross-page e_lfanew values (0x0EF9, 0x0FC0, 0x1000) must all be rejected safely.
+        for bad_lfanew in [MAX_LFANEW + 1, 0x0FC0, 0x1000] {
+            write_u32(&mut pe, 0x3C, bad_lfanew as u32);
+            assert!(!unsafe { supported_for_mode(pe.as_ptr() as usize, true) });
+        }
+
+        // SizeOfOptionalHeader below 0x98 rejected.
+        write_pe_header(&mut pe, 0x80, 0x020B, BUILD_TIME_STAMP, BUILD_IMAGE_SIZE, 0, 0);
+        write_u16(&mut pe, 0x80 + 0x14, 0x90);
         assert!(!unsafe { supported_for_mode(pe.as_ptr() as usize, true) });
 
         // Corrupt NT signature.
@@ -465,10 +537,31 @@ mod tests {
         write_pe_header(&mut pe, 0x80, 0x020B, BUILD_TIME_STAMP ^ 1, BUILD_IMAGE_SIZE, 0, 0);
         assert!(!unsafe { supported_for_mode(pe.as_ptr() as usize, true) });
 
-        // Valid PE32+ at boundary e_lfanew = 0x1000 succeeds.
-        let mut pe_edge = vec![0u8; 0x2000];
-        write_pe_header(&mut pe_edge, 0x1000, 0x020B, BUILD_TIME_STAMP, BUILD_IMAGE_SIZE, 0, 0);
-        assert!(unsafe { supported_for_mode(pe_edge.as_ptr() as usize, true) });
+        // Valid PE32+ at exact single-page upper boundary e_lfanew = 0x0EF8 succeeds.
+        pe.fill(0);
+        write_pe_header(&mut pe, MAX_LFANEW, 0x020B, BUILD_TIME_STAMP, BUILD_IMAGE_SIZE, 0, 0);
+        assert!(unsafe { supported_for_mode(pe.as_ptr() as usize, true) });
+    }
+
+    #[test]
+    fn patched_respects_size_of_headers_and_cross_page_readability() {
+        let mut pe = vec![0u8; 0x1000];
+        write_pe_header(&mut pe, 0x80, 0x020B, BUILD_TIME_STAMP, BUILD_IMAGE_SIZE, 0, 0);
+        // 1 section at 0x80 + 0x18 + 0xF0 = 0x188 named ".tkeys"
+        write_u16(&mut pe, 0x80 + 6, 1);
+        pe[0x188..0x18E].copy_from_slice(b".tkeys");
+        // SAFETY: `pe` is a valid 4 KiB buffer.
+        assert!(unsafe { patched_with_readable(pe.as_ptr() as usize, |_, _| false) });
+
+        // Huge NumberOfSections on a 4 KiB header with SizeOfHeaders = 0x1000 stops cleanly at 0x1000.
+        pe[0x188..0x18E].fill(0);
+        write_u16(&mut pe, 0x80 + 6, 96);
+        assert!(!unsafe { patched_with_readable(pe.as_ptr() as usize, |_, _| true) });
+
+        // SizeOfHeaders = 0x2000 claims sections past page 0, but `is_readable` returns false ->
+        // must stop before reading past 0x1000 without faulting.
+        write_u32(&mut pe, 0x80 + 0x18 + 60, 0x2000);
+        assert!(!unsafe { patched_with_readable(pe.as_ptr() as usize, |_, _| false) });
     }
 
     #[test]
