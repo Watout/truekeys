@@ -425,6 +425,13 @@ pub(super) fn text(en: &str) -> &str {
         "writing truekeys" => "写入 truekeys",
         "writing truekeys.ini" => "写入 truekeys.ini",
         " or " => " 或 ",
+        "Native host (truekeys.asi)" => "原生宿主模式（truekeys.asi）",
+        "Installs truekeys.asi into your host's mods folder and keeps the game's FidelityFX loader untouched." => "将 truekeys.asi 安装到宿主的 mods 目录，并保持游戏原版 FidelityFX 加载器不变。",
+        "Host mods folder (e.g. <host>\\mods)" => "宿主 mods 目录（例如 <host>\\mods）",
+        "The host's mods folder" => "选择宿主的 mods 目录",
+        "LMB v0.9.x: <lmb>\\mods  •  VODKA Continued 1.1.4+: <vodka>\\mods  •  Suspect Native: %LOCALAPPDATA%\\Suspect\\mods" => "LMB v0.9.x：<lmb>\\mods  •  VODKA Continued 1.1.4+：<vodka>\\mods  •  Suspect Native：%LOCALAPPDATA%\\Suspect\\mods",
+        "Choose the host's mods folder to install truekeys.asi." => "请选择宿主的 mods 目录以安装 truekeys.asi。",
+        "mods folder path is empty" => "mods 目录路径不能为空",
         "put keyboard_mouse = false under [input] and key_prompts = false under [dev.rico] there by hand" => "请手动将 [input] 下的 keyboard_mouse 设为 false，并将 [dev.rico] 下的 key_prompts 设为 false",
         other => other,
     }
@@ -610,5 +617,19 @@ macro_rules! zh_format {
     ("{} to {}; Enter to set, arrow up / down to step") => { "范围 {}–{}；回车确认，上下方向键微调" };
     ("{} was on {}: moved, the game takes one key per native action") => { "已移动 {}（原按键 {}）；每个原生动作只能绑定一个按键" };
     ("{}: {label} is on {}") => { "{}：{label} 同时绑定在 {}" };
+    ("mods path {} is a file, not a folder") => { "mods 路径 {} 是文件而非文件夹" };
+    ("parent folder of {} does not exist") => { "{} 的上级目录不存在" };
+    ("{ASI} in {} isn't truekeys (another mod?); left alone. Remove or rename it first") => { "{} 中的 {ASI} 不属于 truekeys（可能是其他模组），已保留原样。请先移除或重命名" };
+    ("creating {}: {e}") => { "创建 {} 时出错：{e}" };
+    ("restored the game's {LOADER} from {LOADER_ORIGINAL}") => { "已从 {LOADER_ORIGINAL} 还原游戏原版 {LOADER}" };
+    ("removed leftover {LOADER_ORIGINAL}") => { "已移除残留的 {LOADER_ORIGINAL}" };
+    ("{} isn't truekeys; left alone") => { "{} 不属于 truekeys，已保留原样" };
+    ("truekeys.asi is installed and up to date ({game}).{vodka}") => { "已安装当前版本的 truekeys.asi（{game}）。{vodka}" };
+    ("Update truekeys to restore the game's {} for native hosts ({game}).{vodka}") => { "更新 truekeys 以为原生宿主还原游戏原版 {}（{game}）。{vodka}" };
+    ("An older truekeys.asi is installed ({game}). Update to this version.{vodka}") => { "检测到旧版 truekeys.asi（{game}），可更新至此版本。{vodka}" };
+    ("The game's {} is missing (not found as {}): restore the game's files first.") => { "游戏缺少原版 {}（也未找到备份 {}），请先还原游戏文件。" };
+    ("Supported game found ({game}). Ready to switch to truekeys.asi (will restore {}).") => { "已找到受支持的游戏（{game}），可切换至 truekeys.asi（将自动还原 {}）。" };
+    ("Supported game found ({game}). Ready to install truekeys.asi.") => { "已找到受支持的游戏（{game}），可以安装 truekeys.asi。" };
+    ("{} in the mods folder isn't truekeys (another mod?). Remove or rename it first.") => { "mods 目录中的 {} 不属于 truekeys（可能是其他模组）。请先移除或重命名。" };
     ("{}: {} carries {}") => { "{}：{} 同时绑定了 {}" };
 }

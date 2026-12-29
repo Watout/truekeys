@@ -16,6 +16,43 @@ pub fn describe(s: &Status) -> (String, bool) {
         return (tr("No supported game exe in this folder. Pick the folder that has the game's .exe.").into(), false);
     };
     let game = core::file_name(game);
+    if let Some(asi) = &s.asi {
+        let vodka = if s.vodka { tr(" It is set up for VODKA too.") } else { "" };
+        return match asi {
+            Loader::Truekeys { .. } if s.up_to_date() => (
+                tr_format!("truekeys.asi is installed and up to date ({game}).{vodka}", game = game, vodka = vodka),
+                true,
+            ),
+            Loader::Truekeys { current: true } if s.standin_installed() || s.original_kept => (
+                tr_format!("Update truekeys to restore the game's {} for native hosts ({game}).{vodka}", core::LOADER, game = game, vodka = vodka),
+                true,
+            ),
+            Loader::Truekeys { current: true } if !s.icons_current => (
+                tr_format!("Update truekeys to restore the matching key icons ({game}).{pengvin}", game = game, pengvin = vodka),
+                true,
+            ),
+            Loader::Truekeys { .. } => (
+                tr_format!("An older truekeys.asi is installed ({game}). Update to this version.{vodka}", game = game, vodka = vodka),
+                true,
+            ),
+            Loader::Missing if s.standin_installed() && !s.original_kept => (
+                tr_format!("The game's {} is missing (not found as {}): restore the game's files first.", core::LOADER, core::LOADER_ORIGINAL),
+                false,
+            ),
+            Loader::Missing if s.standin_installed() || s.original_kept => (
+                tr_format!("Supported game found ({game}). Ready to switch to truekeys.asi (will restore {}).", core::LOADER, game = game),
+                true,
+            ),
+            Loader::Missing => (
+                tr_format!("Supported game found ({game}). Ready to install truekeys.asi.", game = game),
+                true,
+            ),
+            Loader::Unknown | Loader::Original => (
+                tr_format!("{} in the mods folder isn't truekeys (another mod?). Remove or rename it first.", core::ASI),
+                false,
+            ),
+        };
+    }
     let pengvin = match (s.pengvin(), s.vodka) {
         (true, true) => tr(" It is set up for PengVIn and VODKA too."),
         (true, false) => tr(" It is set up for PengVIn too."),
@@ -53,6 +90,9 @@ pub struct InstallTab {
     pengvin: Option<bool>,
     /// The same for VODKA (shown everywhere).
     vodka: Option<bool>,
+    /// Install `truekeys.asi` into a native host's `mods` folder instead of the stand-in DLL.
+    asi_enabled: bool,
+    asi_mods: String,
     status: Option<Result<Status, String>>,
     log: Vec<String>,
     busy: Option<mpsc::Receiver<Done>>,
@@ -61,7 +101,17 @@ pub struct InstallTab {
 
 impl InstallTab {
     pub fn new() -> Self {
-        InstallTab { folder: String::new(), pengvin: None, vodka: None, status: None, log: Vec::new(), busy: None, started: false }
+        InstallTab {
+            folder: String::new(),
+            pengvin: None,
+            vodka: None,
+            asi_enabled: false,
+            asi_mods: String::new(),
+            status: None,
+            log: Vec::new(),
+            busy: None,
+            started: false,
+        }
     }
 
     fn run(&mut self, job: Job, ctx: &egui::Context) {
@@ -70,18 +120,27 @@ impl InstallTab {
         let ctx = ctx.clone();
         let on_pengvin = self.pengvin;
         let on_vodka = self.vodka;
+        let asi_mods = self.asi_enabled
+            .then(|| self.asi_mods.trim())
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from);
         let language = crate::i18n::current();
         std::thread::spawn(move || {
             crate::i18n::set(language);
             let mut log = Vec::new();
-            let config = pengvin::config();
-            let config = config.as_deref();
+            let options = core::Options {
+                pengvin: on_pengvin,
+                vodka: on_vodka,
+                pengvin_config: pengvin::config(),
+                asi_mods,
+            };
             let error = match job {
                 Job::Inspect => None,
-                Job::Install => core::install(&dir, on_pengvin, on_vodka, config, &mut log).err(),
-                Job::Uninstall => core::uninstall(&dir, config, &mut log).err(),
+                Job::Install => core::install_with_options(&dir, &options, &mut log).err(),
+                Job::Uninstall => core::uninstall_with_options(&dir, &options, &mut log).err(),
             };
-            let status = core::inspect(&dir).map_err(|e| tr_format!("Can't read {}: {e}", dir.display(), e = e));
+            let status = core::inspect_with_options(&dir, &options)
+                .map_err(|e| tr_format!("Can't read {}: {e}", dir.display(), e = e));
             let _ = tx.send(Done { status, log, error });
             ctx.request_repaint();
         });
@@ -93,6 +152,8 @@ impl InstallTab {
         if !self.started {
             self.started = true;
             self.folder = shared.settings.game_folder.clone();
+            self.asi_enabled = shared.settings.asi_mode;
+            self.asi_mods = shared.settings.asi_mods.clone();
             if !self.folder.trim().is_empty() {
                 self.run(Job::Inspect, &ctx);
             }
@@ -179,20 +240,25 @@ impl InstallTab {
             ui.add_space(12.0);
 
             let st = self.status.as_ref().and_then(|s| s.as_ref().ok());
-            let can_install = st.is_some_and(|s| s.game.is_some() && describe(s).1);
+            let asi_ready = !self.asi_enabled || !self.asi_mods.trim().is_empty();
+            let can_install = asi_ready && st.is_some_and(|s| s.game.is_some() && describe(s).1);
             let installed = st.is_some_and(Status::anything);
+            #[cfg(not(windows))]
+            let st_pengvin = st.is_some_and(Status::pengvin);
+            let st_vodka = st.is_some_and(|s| s.vodka);
             let label = match st {
                 Some(s) if s.up_to_date() => tr("Reinstall"),
                 Some(s) if s.installed() => tr("Update"),
                 _ => tr("Install"),
             };
 
+            let mut reinspect = false;
             theme::card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 theme::title(ui, tr("Your host"), Some(tr("Only if it applies to you: other hosts need nothing.")));
                 #[cfg(not(windows))]
                 {
-                    let mut on = self.pengvin.unwrap_or(st.is_some_and(|s| s.pengvin()));
+                    let mut on = self.pengvin.unwrap_or(st_pengvin);
                     theme::row(ui, tr("I use PengVIn (native Linux)"), Some(tr("Adds a second file and switches PengVIn's own keyboard and mouse mode off in its config.toml.")), |ui| {
                         ui.add_enabled_ui(!busy, |ui| {
                             if theme::toggle(ui, &mut on).changed() {
@@ -202,7 +268,7 @@ impl InstallTab {
                     });
                     theme::divider(ui);
                 }
-                let mut on = self.vodka.unwrap_or(st.is_some_and(|s| s.vodka));
+                let mut on = self.vodka.unwrap_or(st_vodka);
                 theme::row(ui, tr("I use VODKA"), Some(tr("Switches VODKA's own keyboard and mouse mode off, so truekeys' keys are the only ones.")), |ui| {
                     ui.add_enabled_ui(!busy, |ui| {
                         if theme::toggle(ui, &mut on).changed() {
@@ -210,7 +276,67 @@ impl InstallTab {
                         }
                     });
                 });
+                theme::divider(ui);
+                let mut asi_on = self.asi_enabled;
+                theme::row(
+                    ui,
+                    tr("Native host (truekeys.asi)"),
+                    Some(tr("Installs truekeys.asi into your host's mods folder and keeps the game's FidelityFX loader untouched.")),
+                    |ui| {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if theme::toggle(ui, &mut asi_on).changed() {
+                                self.asi_enabled = asi_on;
+                                shared.settings.asi_mode = asi_on;
+                                shared.save_settings();
+                                reinspect = true;
+                            }
+                        });
+                    },
+                );
+                if self.asi_enabled {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let w = ui.available_width() - 100.0;
+                        let edit = ui.add_enabled(
+                            !busy,
+                            egui::TextEdit::singleline(&mut self.asi_mods)
+                                .hint_text(tr("Host mods folder (e.g. <host>\\mods)"))
+                                .desired_width(w)
+                                .margin(egui::vec2(8.0, 6.0)),
+                        );
+                        if edit.lost_focus() {
+                            let trimmed = self.asi_mods.trim().to_string();
+                            if shared.settings.asi_mods != trimmed {
+                                shared.settings.asi_mods = trimmed;
+                                shared.save_settings();
+                            }
+                            reinspect = true;
+                        }
+                        if ui.add_enabled(!busy, egui::Button::new(tr("Browse…")).min_size(egui::vec2(92.0, 30.0))).clicked() {
+                            if let Some(p) = rfd::FileDialog::new().set_title(tr("The host's mods folder")).pick_folder() {
+                                self.asi_mods = p.display().to_string();
+                                shared.settings.asi_mods = self.asi_mods.clone();
+                                shared.save_settings();
+                                self.log.clear();
+                                reinspect = true;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(tr("LMB v0.9.x: <lmb>\\mods  •  VODKA Continued 1.1.4+: <vodka>\\mods  •  Suspect Native: %LOCALAPPDATA%\\Suspect\\mods"))
+                            .color(theme::FAINT)
+                            .size(12.0),
+                    );
+                    if self.asi_mods.trim().is_empty() {
+                        ui.add_space(4.0);
+                        status_line(ui, tr("Choose the host's mods folder to install truekeys.asi."), theme::WARN);
+                    }
+                }
             });
+            if reinspect && !self.folder.trim().is_empty() {
+                self.run(Job::Inspect, &ctx);
+            }
             ui.add_space(16.0);
 
             ui.horizontal(|ui| {

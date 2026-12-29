@@ -26,8 +26,8 @@ Chinese text uses a locally installed CJK font. No fonts are bundled with the Wi
 
 1. Download from [Releases](https://github.com/FiveNine/truekeys/releases):
    - **Windows:** `truekeys-<version>-windows.zip`. **Extract all of it** to a folder (right-click →
-     *Extract All…*): `truekeys.exe` needs `truekeys.dll` next to it, and running it from inside the
-     zip doesn't bring that along.
+     *Extract All…*): `truekeys.exe` needs `truekeys.dll` and `truekeys.asi` next to it, and
+     running it from inside the zip doesn't bring them along.
    - **Linux:** `truekeys` (one file; make it executable first: right-click → Properties →
      *Allow executing*, or `chmod +x truekeys`).
 2. Run `truekeys`. On the **Install** tab press **Browse…** and pick the game folder (the one with the
@@ -51,7 +51,8 @@ What it does in the game folder:
 - `input_icons_truekeys.gfx`: the keycap icons for button prompts.
 - `truekeys.ini`: your bindings (new, or upgraded as above).
 
-Without a window: `truekeys --install <game folder>` (also `--uninstall`, `--status`).
+Without a window: `truekeys --install <game folder>` (also `--uninstall`, `--status`, and optional
+`--asi-mods <mods folder>` for native hosts).
 
 ### Changing your keys
 
@@ -131,15 +132,37 @@ two files look alike but mean different things, and VODKA stops with an error su
 
 Without the option, `truekeys-run<N>.log` says when VODKA's mode is on.
 
+### Native hosts (LMB v0.9.x, VODKA Continued Native, Suspect Native)
+
+Native ASI hosts load `truekeys.asi` from their own `mods` folder rather than replacing the game's
+FidelityFX loader DLL. The Windows release zip ships `truekeys.asi` beside `truekeys.exe`.
+
+In the installer's **Install** tab, turn on **Native host (`truekeys.asi`)** and select your host's
+`mods` folder (or run `truekeys --install <game folder> --asi-mods <mods folder>`). The installer
+writes `<mods folder>\truekeys.asi`, puts `input_icons_truekeys.gfx` and `truekeys.ini` in the game
+folder, and leaves the game's `amd_fidelityfx_loader_xbox.dll` untouched (if a classic stand-in
+install is present with its verified `_original.dll` backup, the installer restores the stock
+loader automatically).
+
+- **larp-more-better (LMB) v0.9.x Native:** install to `<lmb>\mods\truekeys.asi`. Do **not**
+  replace `amd_fidelityfx_loader_xbox.dll` in the game folder (LMB's title-loader check rejects
+  stand-in replacement).
+- **VODKA Continued Native:** requires **v1.1.4+** (v1.1.3 forces `LARP_NO_MODS=1` and skips ASI
+  mods). Install to `<vodka>\mods\truekeys.asi` (and enable **I use VODKA** / `--vodka` if VODKA's
+  own keyboard & mouse mode is enabled).
+- **Suspect Native v3.x:** ships with a built-in TrueKeys v0.6.2 that reads
+  `%LOCALAPPDATA%\Suspect\native\home\truekeys.ini`. To use a newer external build from this
+  repository instead, install to `%LOCALAPPDATA%\Suspect\mods\truekeys.asi`.
+
 ### Antivirus warnings
 
 The installer isn't code-signed yet, and a plug-in that stands in for a game DLL, patches the game's
 code and reads the keyboard looks a lot like malware to automatic scanners, so a few engines may
 flag it (generic names such as `W32.Malware.…` or `Wacatac…!ml`). On Windows the plug-in ships as
-its own file (`truekeys.dll`, the one the installer puts in the game folder) rather than hidden
-inside the installer, so each can be checked on its own. Each release lists every file's SHA-256 so
-you can check yours on [VirusTotal](https://www.virustotal.com). Everything is built from the source
-in this repository ([Build](#build)); you can build it yourself.
+its own files (`truekeys.dll` and `truekeys.asi`, the ones the installer puts in the game / host
+`mods` folder) rather than hidden inside the installer, so each can be checked on its own. Each
+release lists every file's SHA-256 so you can check yours on [VirusTotal](https://www.virustotal.com).
+Everything is built from the source in this repository ([Build](#build)); you can build it yourself.
 
 Some scan bots also run public YARA rules. Rules that match truekeys and why: `ProgramLanguage_Rust`
 and `TTP_lang_rust` (it's written in Rust), `DontDoThatNoReally` (credit-card-number patterns that
@@ -184,8 +207,8 @@ Requirements: [rustup](https://rustup.rs) (the toolchain and Windows target in
 from Linux [cargo-xwin](https://github.com/rust-cross/cargo-xwin).
 
 ```sh
-cargo build --release -p truekeys-runtime --features asi --target-dir target/asi           # optional ASI, rename truekeys_runtime.dll to truekeys.asi
-cargo build --release -p truekeys-runtime --features standin --target-dir target/standin   # the DLL the installer puts in
+cargo build --release -p truekeys-runtime --features asi --target-dir target/asi           # the ASI DLL for native hosts (truekeys.asi)
+cargo build --release -p truekeys-runtime --features standin --target-dir target/standin   # the stand-in DLL the installer puts in
 cargo build --release -p truekeys-runtime --features pengvin --target-dir target/pengvin   # the one for PengVIn (Linux installer)
 python3 tools/build_icon_library.py                                                        # out/input_icons_truekeys.gfx
 cd installer
@@ -195,9 +218,11 @@ cd ..
 python3 tools/package_release.py                                                           # out/release: the Windows zip, the Linux installer, SHA-256s
 ```
 
-The installers carry the icon library and the ini, and the Linux one the DLL too (the Windows one
-reads `truekeys.dll` from beside itself and checks its SHA-256), so build those first. Tests:
-`cargo test --target x86_64-unknown-linux-gnu -p truekeys-host -p truekeys-controls -p truekeys-runtime`, in
+The installers carry the icon library and the ini, and the Linux one the DLLs too (the Windows one
+reads `truekeys.dll` and `truekeys.asi` from beside itself and checks their SHA-256), so build
+those first. Tests:
+`cargo test --target x86_64-unknown-linux-gnu -p truekeys-host -p truekeys-controls -p truekeys-runtime`,
+`cargo test --target x86_64-unknown-linux-gnu -p truekeys-host --features larp-game-dir`, in
 `installer/` `cargo test --target x86_64-unknown-linux-gnu`, and
 `python3 -m unittest discover -s patcher` (use your host triple). After a change to
 `config/truekeys.ini` is committed, run `tools/previous_defaults.py` so updates recognise the old default.
@@ -238,7 +263,7 @@ the same prefix.
 
 | Host | Which build to use |
 | --- | --- |
-| LMB with a native ASI loader | Windows editor and matching `mods/truekeys.asi` |
+| LMB v0.9.x, VODKA Continued 1.1.4+, Suspect Native | Windows editor and matching `mods/truekeys.asi` |
 | VODKA and other Windows DLL hosts | Windows editor and its matching `truekeys.dll`. Follow the VODKA setup above where applicable. |
 | PengVIn | Linux editor with **I use PengVIn** selected when installing or updating |
 | Wine or Proton | Linux editor with access to the same game folder and shared memory, or Windows editor in the same Wine prefix |

@@ -24,6 +24,10 @@ pub fn data_dir() -> PathBuf {
 pub struct Settings {
     /// The game folder (the one with the game's exe and truekeys.ini). Shared by every tab.
     pub game_folder: String,
+    /// Native host ASI mode (`truekeys.asi` in the host's `mods` folder instead of stand-in DLL).
+    pub asi_mode: bool,
+    /// Host `mods` folder for `truekeys.asi` (empty when unset).
+    pub asi_mods: String,
     /// Installer/editor display only (never written to truekeys.ini).
     pub language: crate::i18n::Language,
     /// Show US Dvorak key positions in Bindings without changing the bindings.
@@ -49,6 +53,8 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             game_folder: String::new(),
+            asi_mode: false,
+            asi_mods: String::new(),
             language: crate::i18n::Language::English,
             dvorak_diagram: false,
             verify_swap: true,
@@ -85,6 +91,8 @@ impl Settings {
             match k {
                 "language" => s.language = crate::i18n::Language::from_tag(v),
                 "game_folder" => s.game_folder = v.to_string(),
+                "asi_mode" => s.asi_mode = on(v).unwrap_or(s.asi_mode),
+                "asi_mods" => s.asi_mods = v.to_string(),
                 "dvorak_diagram" => s.dvorak_diagram = on(v).unwrap_or(s.dvorak_diagram),
                 "verify_swap" => s.verify_swap = on(v).unwrap_or(s.verify_swap),
                 "auto_rollback" => s.auto_rollback = on(v).unwrap_or(s.auto_rollback),
@@ -104,9 +112,11 @@ impl Settings {
         let b = |v: bool| if v { "on" } else { "off" };
         format!(
             "# truekeys app settings (the app rewrites this file)\n\
-             game_folder = {}\nlanguage = {}\ndvorak_diagram = {}\nverify_swap = {}\nauto_rollback = {}\nbackups_keep = {}\n\
+             game_folder = {}\nasi_mode = {}\nasi_mods = {}\nlanguage = {}\ndvorak_diagram = {}\nverify_swap = {}\nauto_rollback = {}\nbackups_keep = {}\n\
              cycle_hotkey = {}\npanic_hotkey = {}\nactive_profile = {}\npending_label = {}\npending_since = {}\n",
             self.game_folder,
+            b(self.asi_mode),
+            self.asi_mods.replace(['\r', '\n'], " "),
             self.language.tag(),
             b(self.dvorak_diagram),
             b(self.verify_swap),
@@ -224,12 +234,17 @@ mod tests {
     #[test]
     fn settings_round_trip_and_defaults() {
         let mut s = Settings::default();
+        assert!(!s.asi_mode && s.asi_mods.is_empty());
         s.game_folder = r"C:\Games\GTA6".into();
+        s.asi_mode = true;
+        s.asi_mods = r"C:\LMB\mods".into();
         s.auto_rollback = false;
         s.backups_keep = 20;
         s.pending_label = "Driving\n(native part)".into();
         let back = Settings::parse(&s.text());
         assert_eq!(back.game_folder, s.game_folder);
+        assert!(back.asi_mode);
+        assert_eq!(back.asi_mods, s.asi_mods);
         assert!(!back.auto_rollback);
         assert_eq!(back.backups_keep, 20);
         assert_eq!(back.pending_label, "Driving (native part)");

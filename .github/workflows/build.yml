@@ -37,6 +37,7 @@ jobs:
           workspaces: |
             . -> target
             . -> target/standin
+            . -> target/asi
             installer -> target
           cache-on-failure: true
       - uses: actions/setup-python@v5
@@ -54,11 +55,12 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           pip install pillow==11.3.0
           python tools/build_icon_library.py
-      - name: Runtime (for the older patcher) and stand-in DLL (for the installer)
+      - name: Runtime (patcher), stand-in DLL, and native-host ASI DLL (for the installer)
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           cargo build --release
           cargo build --release -p truekeys-runtime --features standin --target-dir target/standin
+          cargo build --release -p truekeys-runtime --features asi --target-dir target/asi
       - name: Tests (workspace and patcher)
         env:
           # Override .cargo/config.toml's rust-lld so normal test executables link with MSVC link.exe.
@@ -66,6 +68,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           cargo test --target x86_64-pc-windows-msvc -p truekeys-host -p truekeys-controls -p truekeys-runtime
+          cargo test --target x86_64-pc-windows-msvc -p truekeys-host --features larp-game-dir
           python -m unittest discover -s patcher
       - name: Tests (installer)
         working-directory: installer
@@ -73,9 +76,10 @@ jobs:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: link.exe
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          # On Windows, payload::standin() loads truekeys.dll from beside the running test executable (debug/deps/).
+          # On Windows, payload::standin() and payload::asi() load truekeys.dll and truekeys.asi from beside the running test executable (debug/deps/).
           New-Item -ItemType Directory -Force -Path target/x86_64-pc-windows-msvc/debug/deps | Out-Null
           Copy-Item -Force ../target/standin/x86_64-pc-windows-msvc/release/truekeys_runtime.dll target/x86_64-pc-windows-msvc/debug/deps/truekeys.dll
+          Copy-Item -Force ../target/asi/x86_64-pc-windows-msvc/release/truekeys_runtime.dll target/x86_64-pc-windows-msvc/debug/deps/truekeys.asi
           cargo test --target x86_64-pc-windows-msvc
       - name: Installer (Windows)
         working-directory: installer

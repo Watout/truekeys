@@ -1,23 +1,28 @@
 // Embeds what the installer puts in the game folder: the icon library, the default truekeys.ini and
-// the earlier defaults (for upgrading a user's ini), and the runtime built as the stand-in DLL. The
-// DLL goes inside the Linux installer only (deflated), so that one stays a single file; the Windows
-// installer reads it from beside itself (src/payload.rs) and keeps only its size and SHA-256, since
-// anti-virus scanners read an exe carrying another program as a dropper. Build those first
-// (README.md, Build). For Windows it also links the resources in res/ (icon, manifest, version
-// information).
+// the earlier defaults (for upgrading a user's ini), and the runtime built as the stand-in DLL and
+// native-host ASI DLL. The DLLs go inside the Linux installer only (deflated), so that one stays a
+// single file; the Windows installer reads them from beside itself (src/payload.rs) and keeps only
+// their size and SHA-256, since anti-virus scanners read an exe carrying another program as a
+// dropper. Build those first (README.md, Build). For Windows it also links the resources in res/
+// (icon, manifest, version information).
 use std::path::{Path, PathBuf};
 
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("..");
-    let need = |rel: &str| -> PathBuf {
+    let need_with = |rel: &str, hint: &str| -> PathBuf {
         let p = root.join(rel);
         println!("cargo:rerun-if-changed={}", p.display());
         if !p.is_file() {
-            panic!("{} is missing: build it first (README.md, Build: the stand-in DLL and the icon library)", p.display());
+            panic!("{} is missing: build it first ({hint})", p.display());
         }
         p.canonicalize().unwrap()
     };
+    let need = |rel: &str| need_with(rel, "README.md, Build: the stand-in DLL and the icon library");
     let standin = need("target/standin/x86_64-pc-windows-msvc/release/truekeys_runtime.dll");
+    let asi = need_with(
+        "target/asi/x86_64-pc-windows-msvc/release/truekeys_runtime.dll",
+        "cargo build --release -p truekeys-runtime --features asi --target-dir target/asi",
+    );
     let pengvin = (std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os != "windows")).then(|| need("target/pengvin/x86_64-pc-windows-msvc/release/truekeys_runtime.dll"));
     let library = need("out/input_icons_truekeys.gfx");
     let ini = need("config/truekeys.ini");
@@ -32,11 +37,13 @@ fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let windows = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
     let standin_bytes = std::fs::read(&standin).unwrap();
+    let asi_bytes = std::fs::read(&asi).unwrap();
     let sha256 = |bytes: &[u8]| -> String {
         use sha2::Digest;
         sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
     };
     let standin_sha256 = sha256(&standin_bytes);
+    let asi_sha256 = sha256(&asi_bytes);
     let deflate = |name: &str, bytes: &[u8]| {
         let deflated = out_dir.join(name);
         std::fs::write(&deflated, miniz_oxide::deflate::compress_to_vec(bytes, 10)).unwrap();
@@ -44,6 +51,7 @@ fn main() {
     };
     if !windows {
         code.push_str(&format!("pub static STANDIN_DEFLATED: &[u8] = include_bytes!({});\n", deflate("standin.dll.deflate", &standin_bytes)));
+        code.push_str(&format!("pub static ASI_DEFLATED: &[u8] = include_bytes!({});\n", deflate("asi.dll.deflate", &asi_bytes)));
     }
     // The stand-in for PengVIn, a Linux host: in the Linux installer only.
     if let Some(p) = &pengvin {
@@ -54,6 +62,8 @@ fn main() {
     }
     code.push_str(&format!("pub const STANDIN_LEN: usize = {};\n", standin_bytes.len()));
     code.push_str(&format!("pub const STANDIN_SHA256: &str = {standin_sha256:?};\n"));
+    code.push_str(&format!("pub const ASI_LEN: usize = {};\n", asi_bytes.len()));
+    code.push_str(&format!("pub const ASI_SHA256: &str = {asi_sha256:?};\n"));
     code.push_str(&format!("pub static LIBRARY: &[u8] = include_bytes!({});\n", lit(&library)));
     code.push_str(&format!("pub static INI: &str = include_str!({});\n", lit(&ini)));
     code.push_str("pub static PREVIOUS_INIS: &[(&str, &str)] = &[\n");
