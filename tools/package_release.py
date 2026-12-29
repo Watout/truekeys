@@ -9,6 +9,7 @@
 and prints every file's SHA-256 for the release notes (the zip's contents too, so people can check
 the files they extracted).
 """
+import argparse
 import hashlib
 import re
 import shutil
@@ -27,8 +28,21 @@ def sha256(path: Path) -> str:
 
 
 def main() -> int:
-    version = re.search(r'^version = "([^"]+)"', (ROOT / "installer/Cargo.toml").read_text(), re.M).group(1)
-    missing = [p for p in (WIN_EXE, LINUX_EXE, DLL) if not p.is_file()]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--windows-only",
+        action="store_true",
+        help="Package only the Windows release zip without requiring the Linux binary.",
+    )
+    args = parser.parse_args()
+
+    version = re.search(
+        r'^version = "([^"]+)"',
+        (ROOT / "installer/Cargo.toml").read_text(encoding="utf-8"),
+        re.M,
+    ).group(1)
+    required = (WIN_EXE, DLL) if args.windows_only else (WIN_EXE, LINUX_EXE, DLL)
+    missing = [p for p in required if not p.is_file()]
     if missing:
         print("missing (build them first, README.md Build):", *missing, sep="\n  ", file=sys.stderr)
         return 1
@@ -46,15 +60,17 @@ def main() -> int:
         z.write(DLL, f"{folder}/truekeys.dll")
         z.write(ROOT / "LICENSE", f"{folder}/LICENSE.txt")
         z.write(ROOT / "THIRD-PARTY.md", f"{folder}/THIRD-PARTY.txt")
-    shutil.copy2(LINUX_EXE, out / "truekeys")
-    shutil.copy2(ROOT / "LICENSE", out / "LICENSE.txt")
-    shutil.copy2(ROOT / "THIRD-PARTY.md", out / "THIRD-PARTY.txt")
+    if not args.windows_only:
+        shutil.copy2(LINUX_EXE, out / "truekeys")
+        shutil.copy2(ROOT / "LICENSE", out / "LICENSE.txt")
+        shutil.copy2(ROOT / "THIRD-PARTY.md", out / "THIRD-PARTY.txt")
     print(f"out/release ({version}):\n")
     print("```")
     print(f"{sha256(zip_path)}  {zip_path.name}")
     print(f"{sha256(WIN_EXE)}  {folder}/truekeys.exe  (in the zip)")
     print(f"{sha256(DLL)}  {folder}/truekeys.dll  (in the zip)")
-    print(f"{sha256(out / 'truekeys')}  truekeys  (Linux)")
+    if not args.windows_only:
+        print(f"{sha256(out / 'truekeys')}  truekeys  (Linux)")
     print("```")
     return 0
 
