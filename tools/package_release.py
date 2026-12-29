@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 WIN_EXE = ROOT / "installer/target/x86_64-pc-windows-msvc/release/truekeys.exe"
 LINUX_EXE = ROOT / "installer/target/x86_64-unknown-linux-gnu/release/truekeys"
 DLL = ROOT / "target/standin/x86_64-pc-windows-msvc/release/truekeys_runtime.dll"
+VERSION_RE = re.compile(r"^[0-9]+(\.[0-9]+){2,3}([+-][0-9A-Za-z._-]+)?$")
 
 
 def sha256(path: Path) -> str:
@@ -34,13 +35,27 @@ def main() -> int:
         action="store_true",
         help="Package only the Windows release zip without requiring the Linux binary.",
     )
+    parser.add_argument(
+        "--version",
+        default=None,
+        help="Override release version (e.g. 0.6.3.1) instead of reading installer/Cargo.toml.",
+    )
     args = parser.parse_args()
 
-    version = re.search(
-        r'^version = "([^"]+)"',
-        (ROOT / "installer/Cargo.toml").read_text(encoding="utf-8"),
-        re.M,
-    ).group(1)
+    if args.version is not None:
+        if not VERSION_RE.fullmatch(args.version) or ".." in args.version:
+            print(
+                f"invalid --version {args.version!r}: expected 3- or 4-part numeric version (e.g. 0.6.3 or 0.6.3.1)",
+                file=sys.stderr,
+            )
+            return 1
+        version = args.version
+    else:
+        version = re.search(
+            r'^version = "([^"]+)"',
+            (ROOT / "installer/Cargo.toml").read_text(encoding="utf-8"),
+            re.M,
+        ).group(1)
     required = (WIN_EXE, DLL) if args.windows_only else (WIN_EXE, LINUX_EXE, DLL)
     missing = [p for p in required if not p.is_file()]
     if missing:

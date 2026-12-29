@@ -4,15 +4,31 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag (e.g. v0.6.3.1). Leave empty for CI build only."
+        required: false
+        default: ""
+        type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  group: ${{ github.workflow }}-${{ inputs.release_tag || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && inputs.release_tag == '' }}
 
 jobs:
   build:
     runs-on: windows-latest
     steps:
+      - name: Validate release tag
+        if: inputs.release_tag != ''
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if ($env:RELEASE_TAG -cnotmatch '^v[0-9]+(\.[0-9]+){2,3}(-[0-9A-Za-z.-]+)?$') {
+            Write-Error "Invalid release_tag '$env:RELEASE_TAG'. Expected format like v0.6.3 or v0.6.3.1 (optionally with prerelease suffix)."
+            exit 1
+          }
+          Write-Output "Validated release_tag: $env:RELEASE_TAG"
       - uses: actions/checkout@v4
       - name: Rust toolchain (rust-toolchain.toml)
         run: rustup show
@@ -69,9 +85,23 @@ jobs:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: link.exe
         run: cargo build --release --target x86_64-pc-windows-msvc
       - name: Package
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          python tools/package_release.py --windows-only
+          $version = $null
+          if (-not [string]::IsNullOrEmpty($env:RELEASE_TAG)) {
+            $version = $env:RELEASE_TAG.Substring(1)
+          } elseif ($env:GITHUB_REF.StartsWith('refs/tags/v')) {
+            $version = $env:GITHUB_REF_NAME.Substring(1)
+          }
+          if ($null -ne $version) {
+            python tools/package_release.py --windows-only --version $version
+          } else {
+            python tools/package_release.py --windows-only
+          }
           if (Test-Path dist/truekeys) { Remove-Item -Recurse -Force dist/truekeys }
           New-Item -ItemType Directory -Force -Path dist/truekeys/patcher | Out-Null
           Copy-Item -Force target/x86_64-pc-windows-msvc/release/truekeys_runtime.dll dist/truekeys/
@@ -93,8 +123,8 @@ jobs:
           if-no-files-found: error
 
   release:
-    # A version tag (v0.2.0 ...) publishes the Windows installer as a release.
-    if: startsWith(github.ref, 'refs/tags/v')
+    # A version tag (v0.2.0 ...) or explicit workflow_dispatch release_tag publishes the Windows installer as a release.
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
     needs: [build]
     runs-on: ubuntu-latest
     permissions:
@@ -107,6 +137,9 @@ jobs:
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ inputs.release_tag || github.ref_name }}
           files: |
             artifacts/truekeys-*-windows.zip
           fail_on_unmatched_files: true
